@@ -267,6 +267,7 @@ namespace WasmJit
 		void drop() { op(0x1a); }
 		void select() { op(0x1b); }
 		void unreachable() { op(0x00); }
+		void nop() { op(0x01); }
 
 		// Variables.
 		void local_get(u32 i) { op(0x20); m_body.uleb(i); }
@@ -513,6 +514,13 @@ namespace WasmJit
 			return static_cast<u32>(m_types.size() - 1);
 		}
 
+		// The program's own memory, declared with the size it has now (it never shrinks): with less, the engine takes
+		// every access to a fixed address for one that may trap, and V8 emits such loads twice where it folds them
+		// into the instruction that uses them.
+		void import_program_memory()
+		{
+			import_memory("env", "mem", static_cast<u32>(__builtin_wasm_memory_size(0)), 65536, true);
+		}
 		// Imports must all come before the first add_function().
 		void import_memory(std::string_view mod, std::string_view field, u32 min_pages, u32 max_pages, bool shared)
 		{

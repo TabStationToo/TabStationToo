@@ -976,7 +976,7 @@ namespace
 		const u32 t_v_v = m.type({}, {});
 		const u32 t_i_v = m.type({ValType::I32}, {});
 		const u32 t_v_i = m.type({}, {ValType::I32});
-		m.import_memory("env", "mem", 0, 65536, true);
+		m.import_program_memory();
 		m.import_table("env", "table", 0);
 
 		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(kMaxModuleBlocks);

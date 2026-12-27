@@ -322,7 +322,7 @@ namespace VU1Jit
 				m_type_run = m_m.type({ValType::I32}, {ValType::I32});
 				const u32 t1 = m_m.type({ValType::I32}, {});
 				const u32 t2 = m_m.type({ValType::I32, ValType::I32}, {});
-				m_m.import_memory("env", "mem", 0, 65536, true);
+				m_m.import_program_memory();
 				m_h_kick = m_m.import_function("env", "h_kick", t1);
 				m_h_upper = m_m.import_function("env", vu ? "h_upper" : "h_upper0", t2);
 				m_h_lower = m_m.import_function("env", vu ? "h_lower" : "h_lower0", t2);

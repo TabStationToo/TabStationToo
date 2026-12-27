@@ -421,7 +421,7 @@ namespace VU1Jit
 		using namespace WasmJit;
 		WasmJit::Module m;
 		const u32 type = m.type({ValType::I32}, {ValType::I32});
-		m.import_memory("env", "mem", 0, 65536, true);
+		m.import_program_memory();
 		const u32 helper = m.import_function("env", "h_selftest", type);
 		Function f(1);
 		f.local_get(0);

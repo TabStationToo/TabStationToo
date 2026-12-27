@@ -62,6 +62,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -250,6 +251,9 @@ namespace
 	bool s_link = false; // block linking (tail calls): set by Execute() when the engine has them
 	bool s_failed = false;
 	uptr s_vmap_base = 0;
+	// The speedhacks that blocks are compiled for (EmitInlineEnd()); CheckSpeedhacks() drops them all on a change.
+	s8 s_cycle_rate = 0;
+	bool s_wait_loop = true;
 
 	// Statistics.
 	u64 s_dispatches = 0; // blocks called by the C++ dispatcher
@@ -325,13 +329,47 @@ namespace
 	// have run (--wasm-tiering-budget): for a block of a few instructions that is minutes. Until then it is two to
 	// three times the size, and a game that runs thousands of blocks a frame no longer fits the CPU's caches. The
 	// budget is charged at a loop's backward branch by the bytes from the loop's start, code jumped over included, so
-	// a short loop over a stretch of code that never runs uses most of it (about 0.1 ms, once per block). About 1 MB
-	// is left, so that blocks that hardly run are not optimized for nothing.
-	constexpr u32 kWarmTurns = 13500;
+	// a short loop over a stretch of code that never runs uses most of it (about 0.1 ms, once per block). About 0.5
+	// MB is left, so that blocks that hardly run are not optimized for nothing.
+	constexpr u32 kWarmTurns = 14000;
 	constexpr u32 kWarmOps = 16;
 	bool s_warm_tier = false; // the engine is V8
 
 	Group::~Group() = default;
+
+	// The loop that uses up the budget, `turns` times (a local, not 0).
+	void EmitWarmLoop(Function& f, u32 turns)
+	{
+		const u32 junk = f.local(ValType::V128);
+		f.loop();
+		f.block();
+		f.i32_const(1); // always; V8's optimizing compiler drops the code after it, its baseline one does not
+		f.br_if(0);
+		f.local_get(junk);
+		for (u32 i = 0; i < kWarmOps; i++)
+			f.simd(WasmJit::Simd::I8x16Popcnt);
+		f.local_set(junk);
+		f.end();
+		f.local_get(turns);
+		f.i32_const(1);
+		f.i32_sub();
+		f.local_tee(turns);
+		f.br_if(0);
+		f.end();
+	}
+
+	// The same for the lookup and the branch end of JR, which every module has its own copy of: InstallGroup() calls
+	// each once, set up to take a path that is rare otherwise and has this loop.
+	u32 s_helper_turns = 0;
+	void EmitHelperWarm(Function& f, u32 tmp)
+	{
+		f.i32_const(0);
+		f.i32_load(Addr(&s_helper_turns));
+		f.local_tee(tmp);
+		f.if_unlikely();
+		EmitWarmLoop(f, tmp);
+		f.end();
+	}
 
 	void CheckEntry(EntryDesc* desc)
 	{
@@ -1538,13 +1576,57 @@ namespace
 	// The word at pc in a snapshot (CodeSnapshot), if its page is in it.
 	const u32* SnapWord(const CodeSnapshot* snap, u32 pc);
 
+	// Where blocks stop because the code after it is another block's anyway: at the targets of the page's branches (a
+	// loop's first instruction, where two paths meet). Going on there compiled it again in every block that runs into
+	// it, about twice over in all. Not when the rest is short: a jump and the next block's entry are code too.
+	struct PageCuts
+	{
+		static constexpr u32 kMinWords = 16; // from 12 to 24 made no difference in speed
+		std::bitset<kPageWords> cut;
+
+		PageCuts(const u32* words, u32 page)
+		{
+			if (EEJit::g_dbgmask & 0x800000) // off, to compare
+				return;
+			std::bitset<kPageWords> target;
+			for (u32 i = 0; i < kPageWords; i++)
+			{
+				const u32 code = words[i], op = code >> 26, pc = page + i * 4;
+				u32 to;
+				if (op == 2 || op == 3) // J, JAL
+					to = ((code & 0x03ffffff) << 2) | ((pc + 4) & 0xf0000000);
+				else if ((op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 1 && ((code >> 16) & 0xc) == 0) ||
+						 (op == 0x11 && ((code >> 21) & 31) == 8))
+					to = pc + 4 + (static_cast<s32>(static_cast<s16>(code)) << 2);
+				else
+					continue;
+				if (to - page < 4096)
+					target.set((to - page) >> 2);
+			}
+			// rest: how many instructions a block goes on for from word i
+			u32 rest = 0;
+			for (u32 i = kPageWords; i-- > 0;)
+			{
+				const Decoded d = Decode(words[i]);
+				const bool ends = d.kind == Kind::J || d.kind == Kind::JAL || d.kind == Kind::JR || d.kind == Kind::JALR ||
+								  (IsBranch(d) && !IsNativeBranch(d.kind));
+				rest = ends ? 2 : rest + 1;
+				if (target[i] && rest >= kMinWords)
+				{
+					cut.set(i);
+					rest = 0;
+				}
+			}
+		}
+	};
+
 	class BlockCompiler
 	{
 	public:
 		// host_page: the page's words to compile; host_addr: where the page is in memory (the same unless the words are
 		// a copy, taken for code generated on another thread: `deferred`, see CompileJob).
 		BlockCompiler(u32 type_v_v, u32 type_i_v, u32 page_vaddr, const u32* host_page, const u32* host_addr,
-			u64 vmap_raw, u32* checked, const CodeSnapshot* snap)
+			u64 vmap_raw, u32* checked, const CodeSnapshot* snap, const PageCuts& cuts)
 			: m_tvv(type_v_v)
 			, m_tiv(type_i_v)
 			, m_page(page_vaddr)
@@ -1554,6 +1636,7 @@ namespace
 			, m_deferred(snap != nullptr)
 			, m_snap(snap)
 			, m_checked(checked)
+			, m_cuts(cuts)
 			, m_fn(0)
 			, m_regs(m_fn, ValType::I64, kNumRegs, &RegAddr)
 		{
@@ -1569,16 +1652,21 @@ namespace
 
 	private:
 		u32 Word(u32 pc) const { return m_host[(pc - m_page) >> 2]; }
+		// Whether a block that started before pc stops there (PageCuts).
+		bool Cut(u32 pc) const { return m_cuts.cut[(pc - m_page) >> 2]; }
 
 		// The furthest word the block can read (exclusive), following the same rules as Compile().
 		u32 Scan(u32 start)
 		{
 			u32 pc = start;
 			u32 count = 0;
+			u32 read = start; // the end of the delay slots read
 			for (;;)
 			{
 				if (pc >= m_page + 4096 || count >= kMaxBlockInstrs)
-					return pc;
+					return std::max(pc, read);
+				if (pc != start && Cut(pc))
+					return std::max(pc, read);
 				const Decoded d = Decode(Word(pc));
 				count++;
 				if (IsNativeBranch(d.kind))
@@ -1586,6 +1674,7 @@ namespace
 					const bool ds_ok = (pc + 4 < m_page + 4096) && !IsBranch(Decode(Word(pc + 4)));
 					if (!ds_ok)
 						return pc + 4;
+					read = pc + 8;
 					switch (d.kind)
 					{
 						case Kind::J:
@@ -1682,22 +1771,7 @@ namespace
 				f.i32_load(Addr(&m_entry_desc->warm_turns));
 				f.local_tee(m_a);
 				f.if_();
-				const u32 junk = f.local(ValType::V128);
-				f.loop();
-				f.block();
-				f.i32_const(1); // always; V8's optimizing compiler drops the code after it, its baseline one does not
-				f.br_if(0);
-				f.local_get(junk);
-				for (u32 i = 0; i < kWarmOps; i++)
-					f.simd(WasmJit::Simd::I8x16Popcnt);
-				f.local_set(junk);
-				f.end();
-				f.local_get(m_a);
-				f.i32_const(1);
-				f.i32_sub();
-				f.local_tee(m_a);
-				f.br_if(0);
-				f.end();
+				EmitWarmLoop(f, m_a);
 				f.end();
 			}
 			// Again from the start, which passes now.
@@ -3578,6 +3652,8 @@ namespace
 			s32 lo = 0, hi = 0;
 			for (u32 a = pc; a < m_page + 4096 && run.size() < limit; a += 4)
 			{
+				if (a != pc && Cut(a))
+					break;
 				const u32 code = Word(a);
 				const Decoded d = Decode(code);
 				if (RunFiller(d.kind))
@@ -3966,6 +4042,82 @@ namespace
 			return LeanSlot(Decode(code), code);
 		}
 
+		// Off with -eejit-mask 0x200000, to compare.
+		static bool InlineEnds() { return !(EEJit::g_dbgmask & 0x200000) && s_cycle_rate == 0; }
+
+		// The branch end of kFnLeanEnd for a known target, inline: a call from every taken branch is one more jump for
+		// the CPU to predict, and there are thousands. Pushes whether an event is due (nothing ran yet).
+		void EmitInlineEnd(u32 target)
+		{
+			const auto push_target = [&] {
+				if (target != kAnyPc)
+					m_fn.i32_const(static_cast<s32>(target));
+				else
+					m_fn.local_get(m_j);
+			};
+			Function& f = m_fn;
+			const u32 bc = Addr(intJitBlockCycles());
+			const u32 last = Addr(intJitLastBranchTo());
+			f.i32_const(0);
+			f.i32_load(bc);
+			PushPending();
+			f.i32_add();
+			if (m_cyc_dirty)
+			{
+				f.local_get(m_cyc);
+				f.i32_add();
+			}
+			f.local_set(m_a);
+			f.i32_const(0); // the store's address
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.cycle));
+			// max(cycles >> 3, 1), and 1 more for the second update when the last branch had this target too (WaitLoop),
+			// of the 0 to 7 left
+			f.local_get(m_a);
+			f.i32_const(3);
+			f.i32_shr_u();
+			if (m_pending < 8)
+			{
+				f.i32_const(1);
+				f.local_get(m_a);
+				f.i32_const(8);
+				f.i32_ge_u();
+				f.select();
+			}
+			if (s_wait_loop && target != kAnyPc)
+			{
+				f.i32_const(0);
+				f.i32_load(last);
+				f.i32_const(static_cast<s32>(target));
+				f.i32_eq();
+				f.i32_add();
+			}
+			f.i64_extend_i32_u();
+			f.i64_add();
+			f.local_tee(m_k);
+			f.i64_store(Addr(&cpuRegs.cycle));
+			f.i32_const(0);
+			f.local_get(m_a);
+			f.i32_const(7);
+			f.i32_and();
+			f.i32_store(bc);
+			f.i32_const(0);
+			push_target();
+			f.i32_store(last);
+			f.i32_const(0);
+			push_target();
+			f.i32_store(Addr(&cpuRegs.pc));
+			if (EEJit::g_trace)
+			{
+				f.i32_const(1);
+				return;
+			}
+			f.local_get(m_k);
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.nextEventCycle));
+			f.i64_ge_s();
+		}
+
 		// A taken branch: the delay slot, the branch end (kFnLeanEnd), and on to the target. What the generic path
 		// writes for C++ to see (PC, code, cpuRegs.branch) is only written where C++ is called.
 		void EmitLeanTaken(u32 pc, u32 target, s32 site)
@@ -3983,6 +4135,51 @@ namespace
 				f.i32_const(0);
 				f.i32_const(static_cast<s32>(code));
 				f.i32_store(Addr(&cpuRegs.code));
+			}
+			if (target == kAnyPc && InlineEnds())
+			{
+				// The target of the last branch again may be a wait loop: below.
+				if (s_wait_loop)
+				{
+					f.i32_const(0);
+					f.i32_load(Addr(intJitLastBranchTo()));
+					f.local_get(m_j);
+					f.i32_ne();
+					f.if_();
+				}
+				EmitInlineEnd(kAnyPc);
+				f.if_unlikely();
+				CallVoid(FnIndex(&intJitBranchTest));
+				f.end();
+				m_links.push_back({f.return_call_patchable(), kAnyPc});
+				if (!s_wait_loop)
+					return;
+				f.end();
+			}
+			if (target != kAnyPc && InlineEnds())
+			{
+				const bool near = target >= m_page && target < m_page + 4096;
+				EmitInlineEnd(target);
+				if (site >= 0)
+				{
+					f.local_tee(m_a);
+					f.if_unlikely();
+					CallVoid(FnIndex(&intJitBranchTest));
+					f.end();
+					EmitSpinTry(site, true);
+					if (near)
+						f.local_get(m_a);
+				}
+				if (site < 0 || near)
+				{
+					f.if_unlikely();
+					if (site < 0)
+						CallVoid(FnIndex(&intJitBranchTest));
+					m_links.push_back({f.return_call_patchable(), kAnyPc});
+					f.end();
+				}
+				m_links.push_back({f.return_call_patchable(), near ? target : kAnyPc});
+				return;
 			}
 			if (target != kAnyPc)
 				f.i32_const(static_cast<s32>(target));
@@ -4053,6 +4250,22 @@ namespace
 			f.end();
 		}
 
+		// Pushes whether intBranchTest() has something to do.
+		void EmitDue()
+		{
+			Function& f = m_fn;
+			if (EEJit::g_trace || *intJitBiosHooksActive())
+			{
+				f.call(kFnBranchDue);
+				return;
+			}
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.cycle));
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.nextEventCycle));
+			f.i64_ge_s();
+		}
+
 		// The test after a branch not taken (resume: the interpreter's PC there). It can only find an event due if
 		// one was already due when the block was entered, or C++ ran since the last test: the cycle counter only
 		// moves at taken branches.
@@ -4060,7 +4273,7 @@ namespace
 		{
 			Function& f = m_fn;
 			if (m_test_due)
-				f.call(kFnBranchDue);
+				EmitDue();
 			else if (m_chk_set)
 				f.local_get(m_chk);
 			else
@@ -4078,7 +4291,7 @@ namespace
 			CallVoid(FnIndex(&intJitBranchTest));
 			CheckPc(resume);
 			// Still due (or due again): the next test must see it.
-			f.call(kFnBranchDue);
+			EmitDue();
 			f.if_unlikely();
 			m_links.push_back({f.return_call_patchable(), kAnyPc});
 			f.end();
@@ -4297,7 +4510,7 @@ namespace
 				FlushCycles();
 				// intJitBranchTest() when it has something to do (EmitBranchDueFunction()), with the registers
 				// written back before and read again after (BIOS hooks, savestates).
-				f.call(kFnBranchDue);
+				EmitDue();
 				f.if_unlikely();
 				const RegState saved_regs = Regs();
 				WritebackAll();
@@ -4351,6 +4564,20 @@ namespace
 					if (pc < m_page + 4096)
 						next->push_back(pc);
 					ExitTo(pc);
+					break;
+				}
+				if (pc != start && Cut(pc))
+				{
+					next->push_back(pc);
+					FlushCycles();
+					WritebackAll();
+					f.i32_const(0);
+					f.i32_const(static_cast<s32>(pc));
+					f.i32_store(Addr(&cpuRegs.pc));
+					// Not Leave(), which looks at cpuBlockCycles for the dispatcher's straight-line test: what a page can add
+					// to it before the next taken branch or the next page is far below that test's 2^20.
+					if (s_link)
+						m_links.push_back({f.return_call_patchable(), pc});
 					break;
 				}
 				const u32 code = Word(pc);
@@ -4416,6 +4643,7 @@ namespace
 		u32* m_checked; // the page generation this block's code was last compared at
 		std::unique_ptr<u32[]> m_cmp_desc; // CompareCode()'s descriptor, kept by the module (Group::cmp_descs)
 		std::unique_ptr<EntryDesc> m_entry_desc; // ... or CheckEntry()'s
+		const PageCuts& m_cuts;
 		u32 m_region_start = 0, m_region_words = 0; // the words its entry checks compare
 		bool m_tracked = false; // ... skipping the compare when the page was not written (CodeWrites.h)
 
@@ -4758,6 +4986,7 @@ namespace
 		f.if_();
 		if (reg)
 		{
+			EmitHelperWarm(f, tmp);
 			f.i32_const(2);
 			f.return_();
 		}
@@ -4855,7 +5084,11 @@ namespace
 		f.i32_load(Addr(intJitBlockCycles()));
 		f.i32_const(1 << 20);
 		f.i32_ge_u();
-		ret0_if();
+		f.if_();
+		EmitHelperWarm(f, p);
+		f.i32_const(0);
+		f.return_();
+		f.end();
 		f.i32_const(0);
 		f.i32_load(Addr(&cpuRegs.pc));
 		f.local_tee(pc);
@@ -4951,11 +5184,12 @@ namespace
 		const u32 t_v_v = m.type({}, {});
 		const u32 t_i_v = m.type({ValType::I32}, {});
 		const u32 t_v_i = m.type({}, {ValType::I32});
-		m.import_memory("env", "mem", 0, 65536, true);
+		m.import_program_memory();
 		m.import_table("env", "table", 0);
 
 		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(kMaxModuleBlocks);
 		std::vector<u32>& pcs = out->pcs;
+		std::unordered_map<u32, PageCuts> cuts; // by page
 		std::vector<std::unique_ptr<BlockCompiler>> blocks;
 		std::vector<u32> work{entry};
 		u32 first = entry; // the entry whose neighbours `work` holds
@@ -5017,7 +5251,8 @@ namespace
 				raw = vmv.raw();
 			}
 			std::vector<u32> next;
-			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, page, host, host_addr, raw, &checked[pcs.size()], snap));
+			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, page, host, host_addr, raw, &checked[pcs.size()], snap,
+				cuts.try_emplace(page, host, page).first->second));
 			blocks.back()->Run(pc, &next);
 			pcs.push_back(pc);
 			for (u32 n : next)
@@ -5042,11 +5277,19 @@ namespace
 		}
 		// Block i is function kFnFirstBlock + i; the next one returns 0 (links to blocks outside the module).
 		const u32 nblocks = static_cast<u32>(pcs.size());
+		// V8 inlines functions of up to 500 bytes into their callers, which made the blocks larger and slower: the two
+		// that blocks still call or go on to are made longer than that.
+		const auto pad = [](Function f) {
+			f.return_();
+			for (u32 i = 0; i < 500; i++)
+				f.nop();
+			return f;
+		};
 		m.add_function(t_i_v, EmitBranchEndFunction(t_v_v, t_i_v));
 		m.add_function(t_v_i, EmitBranchDueFunction());
 		const u32 t_ii_i = m.type({ValType::I32, ValType::I32}, {ValType::I32});
 		m.add_function(t_ii_i, EmitLeanEndFunction(t_v_v, false));
-		m.add_function(t_ii_i, EmitLeanEndFunction(t_v_v, true));
+		m.add_function(t_ii_i, pad(EmitLeanEndFunction(t_v_v, true)));
 		const u32 t_iii_v = m.type({ValType::I32, ValType::I32, ValType::I32}, {});
 		const u32 t_iii_i = m.type({ValType::I32, ValType::I32, ValType::I32}, {ValType::I32});
 		for (void (*fn)(u32, u32, u32) : {&SideExit, &SideExitSlot})
@@ -5084,9 +5327,11 @@ namespace
 				m.name_function(index, name);
 			}
 		}
-		const u32 lookup = m.add_function(t_v_i, EmitLookup(t_v_i));
+		const u32 lookup = m.add_function(t_v_i, pad(EmitLookup(t_v_i)));
 		if (EEJit::g_stats)
 			m.name_function(lookup, "ee_lookup");
+		m.export_function("lookup", lookup);
+		m.export_function("end", kFnLeanEndReg);
 		for (const auto& bc : blocks)
 		{
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
@@ -5097,6 +5342,27 @@ namespace
 		out->checked = std::move(checked);
 		out->gen_ns = static_cast<u64>(timer.GetTimeNanoseconds());
 		return true;
+	}
+
+	// Uses up V8's tiering budget for a module's lookup and its branch end of JR (EmitHelperWarm()): the paths taken
+	// here return before they change anything.
+	void WarmHelpers(int instance)
+	{
+		s_helper_turns = kWarmTurns;
+		if (const int slot = wasmjit_add_function(instance, "lookup"))
+		{
+			u32* const cycles = intJitBlockCycles();
+			const u32 saved = std::exchange(*cycles, 1u << 20);
+			reinterpret_cast<BlockFn>(static_cast<uptr>(slot))();
+			*cycles = saved;
+			wasmjit_remove_function(slot);
+		}
+		if (const int slot = EmuConfig.Speedhacks.WaitLoop ? wasmjit_add_function(instance, "end") : 0)
+		{
+			reinterpret_cast<int (*)(u32, u32)>(static_cast<uptr>(slot))(*intJitLastBranchTo(), 0);
+			wasmjit_remove_function(slot);
+		}
+		s_helper_turns = 0;
 	}
 
 	// Compiles a built module with the engine and puts its blocks in the cache (EE thread). A module built on
@@ -5157,6 +5423,8 @@ namespace
 		}
 		g->first.module = module;
 		g->first.instance = instance;
+		if (s_warm_tier && !(EEJit::g_dbgmask & 0x20000000))
+			WarmHelpers(instance);
 		for (u32 i = 0; i < pcs.size(); i++)
 		{
 			char name[16];
@@ -5495,6 +5763,16 @@ void EEJit::NoteMapping(u32 vpage)
 	CodeWrites::g_gen[old.assumePtr(vaddr) >> 12] = 0;
 }
 
+// Between blocks.
+static void CheckSpeedhacks()
+{
+	if (s_cycle_rate == EmuConfig.Speedhacks.EECycleRate && s_wait_loop == static_cast<bool>(EmuConfig.Speedhacks.WaitLoop))
+		return;
+	s_cycle_rate = EmuConfig.Speedhacks.EECycleRate;
+	s_wait_loop = EmuConfig.Speedhacks.WaitLoop;
+	FlushAll(true);
+}
+
 void EEJit::RequestFlush()
 {
 	s_flush_requested = true;
@@ -5530,6 +5808,7 @@ void EEJit::Execute()
 	}();
 	s_warm_tier = v8;
 
+	CheckSpeedhacks();
 	s_running = true;
 	u32* const block_cycles = intJitBlockCycles();
 	// Whether the PC was reached by a jump, a taken branch or an exception, or by leaving compiled code: the
@@ -5538,7 +5817,10 @@ void EEJit::Execute()
 	for (;;)
 	{
 		if (g_FrameCount != s_ahead_frame) [[unlikely]]
+		{
+			CheckSpeedhacks();
 			CodeListVsync();
+		}
 		if (s_job_busy) [[unlikely]]
 			PollGroup();
 		const u32 pc = cpuRegs.pc;
