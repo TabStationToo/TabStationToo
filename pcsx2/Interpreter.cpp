@@ -759,6 +759,11 @@ void intJitExecOne()
 	intTestEventsInStraightLineCode();
 }
 
+void intJitExecInstruction()
+{
+	execI();
+}
+
 // A taken branch after its delay slot: doBranch() without the delay slot.
 void intJitBranchEnd(u32 target)
 {

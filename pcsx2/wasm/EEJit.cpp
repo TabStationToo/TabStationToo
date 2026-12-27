@@ -17,6 +17,12 @@
 //   in wasm and calls the event test only when an event is due (EmitBranchEndFunction()). Branches not taken run the
 //   interpreter's event test where it does (BEQ/BNE and the likely branches), also only when it has something to do.
 //   (Inline at each branch, the branch end made the code 45% larger and SpiderMonkey 20% slower.)
+//   A taken branch whose delay slot needs no C++ has a shorter end (EmitLeanTaken(), EmitLeanEndFunction()): the PC,
+//   the code word and cpuRegs.branch are written only where C++ will read them. The test after a branch not taken is
+//   left out when no event can have become due since the last one (EmitLeanTest()).
+// - Side exits: a load or store that is not one of aligned, directly mapped memory leaves the block. SideExit() runs
+//   it on the interpreter, and the block at the next PC goes on. The slow path inside the block that this replaces
+//   made up a third of the generated code.
 // - Other instructions: ALU, shifts, HI/LO moves, multiplies, the aligned loads and stores of RAM/ROM/scratchpad and
 //   LDL/LDR/SDL/SDR there, and with VU0 idle the common COP2 ops (FMAC ops with their flags, moves, LQC2/SQC2,
 //   QMFC2/QMTC2, CFC2/CTC2) the FPU's moves, compares, BC1x branches and arithmetic (FPU.cpp's clamping and flags;
@@ -217,7 +223,11 @@ namespace
 	// EmitBranchDueFunction()), then its blocks, then the lookup (EmitLookup()).
 	constexpr u32 kFnBranchEnd = 0;
 	constexpr u32 kFnBranchDue = 1;
-	constexpr u32 kFnFirstBlock = 2;
+	constexpr u32 kFnLeanEnd = 2; // a taken branch with a known target (EmitLeanEndFunction())
+	constexpr u32 kFnLeanEndReg = 3; // ... JR and JALR
+	constexpr u32 kFnSideExit = 4; // a memory access C++ has to do (EmitSideExitFunction())
+	constexpr u32 kFnSideExitSlot = 5; // ... in a taken branch's delay slot
+	constexpr u32 kFnFirstBlock = 6;
 
 	struct Group
 	{
@@ -287,6 +297,32 @@ namespace
 		for (u32 i = 0; i < desc[1]; i++)
 			diff |= host[i] ^ desc[3 + i];
 		desc[2] = diff;
+	}
+
+	// Side exits: a block leaves for good where a memory access is not one of directly mapped, aligned memory. The
+	// interpreter runs the access (`count` instructions from pc: a run of accesses through one base register), and the
+	// block at the PC after it goes on. `cycles`: those not in cpuBlockCycles yet.
+	void SideExit(u32 pc, u32 cycles, u32 count)
+	{
+		*intJitBlockCycles() += cycles;
+		cpuRegs.pc = pc;
+		for (; count > 0; count--)
+		{
+			pc += 4;
+			intJitExecInstruction();
+			if (cpuRegs.pc != pc) // an exception
+				return;
+		}
+	}
+
+	// The same for the delay slot of a taken branch, with the branch end.
+	void SideExitSlot(u32 pc, u32 cycles, u32 target)
+	{
+		*intJitBlockCycles() += cycles;
+		cpuRegs.pc = pc;
+		cpuRegs.branch = 1;
+		intJitExecInstruction();
+		intJitBranchEnd(target);
 	}
 
 	template <typename F>
@@ -1519,6 +1555,14 @@ namespace
 			}
 		}
 
+		// Parts that can be turned off to compare (-eejit-mask): side exits (SideExit()), branches without the generic
+		// branch end (LeanBranch()), and event tests left out after branches not taken (EmitLeanTest()).
+		static bool SideExits() { return !(EEJit::g_dbgmask & 0x8000000) && s_link; }
+		static bool LeanBranches() { return !(EEJit::g_dbgmask & 0x2000000) && s_link && !*intJitBiosHooksActive(); }
+		static bool LeanTests() { return !(EEJit::g_dbgmask & 0x4000000) && !EEJit::g_trace; }
+		// To the slow path: rare, so the engine moves it out of the way of the code that runs.
+		void SlowIf(u32 depth) { m_fn.br_if_unlikely(depth); }
+
 		void EmitEntryChecks(u32 start, u32 end)
 		{
 			Function& f = m_fn;
@@ -1529,7 +1573,7 @@ namespace
 			f.i64_load(static_cast<u32>(s_vmap_base + (m_page >> 12) * sizeof(VTLBVirtual)));
 			f.i64_const(static_cast<s64>(m_vmap_raw));
 			f.i64_ne();
-			f.br_if(0);
+			SlowIf(0);
 			const u32 host = Addr(m_host_addr) + (start - m_page);
 			const u32 nwords = (end - start) >> 2;
 			m_region_start = start;
@@ -1548,7 +1592,7 @@ namespace
 			f.call_indirect(m_tiv, 0);
 			f.i32_const(0);
 			f.i32_load(Addr(&m_cmp_desc[2]));
-			f.br_if(0);
+			SlowIf(0);
 			if (tracked)
 				CodeWrites::EmitCompared(f, m_checked, m_a);
 			f.br(1);
@@ -1703,7 +1747,7 @@ namespace
 			f.i32_load(Addr(&cpuRegs.pc));
 			f.i32_const(static_cast<s32>(expected));
 			f.i32_ne();
-			f.if_();
+			f.if_unlikely();
 			f.i32_const(0);
 			f.return_();
 			f.end();
@@ -1814,6 +1858,8 @@ namespace
 			CallVoid(FnIndex(d.op->interpret));
 			const u64 writes = FallbackWrites(code);
 			m_regs.Invalidate(writes); // not dirty: written back before the call
+			EEJIT_CHECK(!m_lean_slot);
+			m_test_due = true;
 			if ((code >> 26) == 0x10) // COP0: MTC0 may change Config
 				RefreshFactor();
 			if (!in_delay_slot)
@@ -3192,7 +3238,7 @@ namespace
 			Ld32(Addr(&VU0.VI[REG_VPU_STAT].UL));
 			f.i32_const(1);
 			f.i32_and();
-			f.br_if(0);
+			SlowIf(0);
 			if (lq || sq)
 			{
 				const u32 rs = Rs(code);
@@ -3211,7 +3257,7 @@ namespace
 				f.local_tee(m_v);
 				f.i64_const(0);
 				f.i64_lt_s();
-				f.br_if(0);
+				SlowIf(0);
 				EEJIT_CHECK(Regs() == pre);
 				if (lq)
 				{
@@ -3245,6 +3291,7 @@ namespace
 			CallVoid(FnIndex(d.op->interpret));
 			if (!in_delay_slot)
 				CheckPc(pc + 4);
+			SlowCalled();
 			if (o.type == C2::QMFC2 || o.type == C2::CFC2) // the GPRs the interpreter's function writes
 				Invalidate(rt);
 			Reconcile(fast);
@@ -3466,7 +3513,7 @@ namespace
 			{
 				f.i32_const(static_cast<s32>(mask));
 				f.i32_and();
-				f.br_if(0);
+				SlowIf(0);
 				f.local_get(m_a);
 			}
 			f.i32_const(lo);
@@ -3478,7 +3525,7 @@ namespace
 			f.i32_xor();
 			f.i32_const(12);
 			f.i32_shr_u();
-			f.br_if(0);
+			SlowIf(0);
 			f.local_get(m_a);
 			f.i32_const(12);
 			f.i32_shr_u();
@@ -3491,7 +3538,7 @@ namespace
 			f.local_tee(m_v);
 			f.i64_const(0);
 			f.i64_lt_s();
-			f.br_if(0);
+			SlowIf(0);
 			EEJIT_CHECK(Regs() == pre);
 			f.local_get(m_v);
 			f.i32_wrap_i64();
@@ -3543,6 +3590,14 @@ namespace
 			Regs() = pre;
 			m_pending = pending0;
 			m_cyc_dirty = cyc_dirty0;
+			if (SideExits())
+			{
+				EmitSideExit(pc, m_pending, static_cast<u32>(run.size()));
+				Regs() = fast;
+				m_pending = pending;
+				f.end(); // done
+				return;
+			}
 			for (u32 i = 0; i < run.size(); i++)
 			{
 				if (run[i].size == 0)
@@ -3605,7 +3660,7 @@ namespace
 			{
 				f.i32_const(align_mask);
 				f.i32_and();
-				f.br_if(0);
+				SlowIf(0);
 				f.local_get(m_a);
 			}
 			f.i32_const(12);
@@ -3624,7 +3679,7 @@ namespace
 			f.local_tee(m_v);
 			f.i64_const(0);
 			f.i64_lt_s();
-			f.br_if(0);
+			SlowIf(0);
 			EEJIT_CHECK(Regs() == pre);
 
 			auto host = [&] { f.local_get(m_v); f.i32_wrap_i64(); };
@@ -3658,18 +3713,246 @@ namespace
 			f.end(); // slow
 			const RegState fast = Regs();
 			Regs() = pre;
+			if (SideExits() && (!in_delay_slot || m_lean_slot))
+			{
+				EmitSideExit(pc, m_pending - d.op->cycles, 1);
+				Regs() = fast;
+				f.end(); // done
+				return;
+			}
 			StorePcCode(pc, code);
 			FlushCyclesSlowPath();
 			WritebackAll();
+			if (m_lean_slot)
+			{
+				f.i32_const(0);
+				f.i32_const(1);
+				f.i32_store(Addr(&cpuRegs.branch));
+			}
 			CallVoid(FnIndex(d.op->interpret));
 			if (!in_delay_slot)
 				CheckPc(pc + 4);
+			if (m_lean_slot)
+				EmitLeanSlotCheck();
+			SlowCalled();
 			if (is_load) // the interpreter's function wrote rt
 				Invalidate(rt);
 			Reconcile(fast);
 			f.end(); // done
 			if (m_pending || m_cyc_dirty)
 				m_cyc_dirty = true;
+		}
+
+		// Leaves the block for SideExit() at pc, with the cycles before it (pending: m_pending's part).
+		void EmitSideExit(u32 pc, u32 pending, u32 count)
+		{
+			Function& f = m_fn;
+			WritebackAll();
+			f.i32_const(static_cast<s32>(pc));
+			f.i32_const(static_cast<s32>(pending));
+			f.local_get(m_f);
+			f.i32_mul();
+			if (m_cyc_dirty)
+			{
+				f.local_get(m_cyc);
+				f.i32_add();
+			}
+			if (!m_lean_slot)
+				f.i32_const(static_cast<s32>(count));
+			else if (m_lean_target != kAnyPc)
+				f.i32_const(static_cast<s32>(m_lean_target));
+			else
+				f.local_get(m_j);
+			f.patch_func(f.return_call_patchable(), m_lean_slot ? kFnSideExitSlot : kFnSideExit);
+		}
+
+		// ---- lean branches --------------------------------------------------------------------------------------
+		// A slow path called C++, which may have scheduled an event: the next branch not taken tests for it.
+		void SlowCalled()
+		{
+			if (!m_chk_ok)
+			{
+				m_chk = m_fn.local(ValType::I32);
+				m_chk_ok = true;
+			}
+			m_fn.i32_const(1);
+			m_fn.local_set(m_chk);
+			m_chk_set = true;
+		}
+
+		// In a lean delay slot's slow path, after the interpreter's function (every register written back): when it
+		// raised an exception (cpuRegs.branch is 0), the interpreter's own branch end, and out.
+		void EmitLeanSlotCheck()
+		{
+			Function& f = m_fn;
+			f.i32_const(0);
+			f.i32_load(Addr(&cpuRegs.branch));
+			f.i32_eqz();
+			f.if_unlikely();
+			if (m_lean_target != kAnyPc)
+				f.i32_const(static_cast<s32>(m_lean_target));
+			else
+				f.local_get(m_j);
+			f.i32_const(static_cast<s32>(FnIndex(&intJitBranchEnd)));
+			f.call_indirect(m_tiv, 0);
+			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			f.end();
+			f.i32_const(0);
+			f.i32_const(0);
+			f.i32_store(Addr(&cpuRegs.branch));
+		}
+
+		// Delay slots that call C++ only in a memory access's slow path, if at all.
+		static bool LeanSlot(const Decoded& d, u32 code)
+		{
+			const Kind k = d.kind;
+			if (k >= Kind::LB && k <= Kind::SDR)
+				return Rt(code) != 0 || (k >= Kind::SB && k <= Kind::SWC1) || k >= Kind::SDL;
+			return k == Kind::Nop || (k >= Kind::SLL && k <= Kind::MTSAH) || k == Kind::Mmi ||
+				   (k >= Kind::ADDIU && k <= Kind::LUI) || (k >= Kind::MFC1 && k <= Kind::DIV_S);
+		}
+
+		// Whether the taken branch at pc can end lean: the parts of the branch end that depend on the target only,
+		// decided here. The wait loop skip (_doBranch_afterDelaySlot()) needs a target without memory, or one of
+		// two loops; a loop in RAM only updates the cycles twice.
+		bool LeanBranch(u32 pc, u32 target)
+		{
+			if (!LeanBranches() || pc + 4 >= m_page + 4096)
+				return false;
+			if (target != kAnyPc && (target == 0x81fc0 || target == pc + 8 || (target & 0x1fffffff) >= Ps2MemSize::MainRam))
+				return false;
+			const u32 code = Word(pc + 4);
+			return LeanSlot(Decode(code), code);
+		}
+
+		// A taken branch: the delay slot, the branch end (kFnLeanEnd), and on to the target. What the generic path
+		// writes for C++ to see (PC, code, cpuRegs.branch) is only written where C++ is called.
+		void EmitLeanTaken(u32 pc, u32 target, s32 site)
+		{
+			Function& f = m_fn;
+			const u32 code = Word(pc + 4);
+			s_guest_instrs++;
+			m_lean_slot = true;
+			m_lean_target = target;
+			EmitInstruction(pc + 4, code, Decode(code), true);
+			m_lean_slot = false;
+			WritebackAll();
+			if (EEJit::g_trace) // hashed
+			{
+				f.i32_const(0);
+				f.i32_const(static_cast<s32>(code));
+				f.i32_store(Addr(&cpuRegs.code));
+			}
+			if (target != kAnyPc)
+				f.i32_const(static_cast<s32>(target));
+			else
+				f.local_get(m_j);
+			PushPending();
+			if (m_cyc_dirty)
+			{
+				f.local_get(m_cyc);
+				f.i32_add();
+			}
+			f.call(target != kAnyPc ? kFnLeanEnd : kFnLeanEndReg);
+			if (target == kAnyPc)
+			{
+				// 2: maybe a wait loop, and nothing done yet.
+				f.i32_const(2);
+				f.i32_eq();
+				f.if_unlikely();
+				StorePcCode(pc + 4, code);
+				f.i32_const(0);
+				f.i32_const(1);
+				f.i32_store(Addr(&cpuRegs.branch));
+				FlushCycles();
+				EmitBranchEnd(target);
+				f.end();
+				m_links.push_back({f.return_call_patchable(), kAnyPc});
+				return;
+			}
+			f.local_set(m_a); // 1: an event test ran, the PC may be another
+			if (site >= 0)
+				EmitSpinTry(site, true);
+			if (target < m_page || target >= m_page + 4096)
+			{
+				m_links.push_back({f.return_call_patchable(), kAnyPc});
+				return;
+			}
+			f.local_get(m_a);
+			f.if_unlikely();
+			Leave(target, false);
+			f.end();
+			m_links.push_back({f.return_call_patchable(), target});
+		}
+
+		// The site's wait (s_spin_wait) counted down here; SpinTry() when it is 0. mark: m_a = 1 after it (it may
+		// have moved the PC).
+		void EmitSpinTry(s32 site, bool mark)
+		{
+			Function& f = m_fn;
+			const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
+			f.i32_const(0);
+			f.i32_load(wait);
+			f.if_();
+			f.i32_const(0);
+			f.i32_const(0);
+			f.i32_load(wait);
+			f.i32_const(1);
+			f.i32_sub();
+			f.i32_store(wait);
+			f.else_();
+			f.i32_const(site);
+			f.i32_const(static_cast<s32>(FnIndex(&SpinTry)));
+			f.call_indirect(m_tiv, 0);
+			if (mark)
+			{
+				f.i32_const(1);
+				f.local_set(m_a);
+			}
+			f.end();
+		}
+
+		// The test after a branch not taken (resume: the interpreter's PC there). It can only find an event due if
+		// one was already due when the block was entered, or C++ ran since the last test: the cycle counter only
+		// moves at taken branches.
+		void EmitLeanTest(u32 resume, u32 code)
+		{
+			Function& f = m_fn;
+			if (m_test_due)
+				f.call(kFnBranchDue);
+			else if (m_chk_set)
+				f.local_get(m_chk);
+			else
+				return;
+			f.if_unlikely();
+			const RegState saved_regs = Regs();
+			f.i32_const(0);
+			f.i32_const(static_cast<s32>(resume));
+			f.i32_store(Addr(&cpuRegs.pc));
+			f.i32_const(0);
+			f.i32_const(static_cast<s32>(code));
+			f.i32_store(Addr(&cpuRegs.code));
+			FlushCyclesSlowPath();
+			WritebackAll();
+			CallVoid(FnIndex(&intJitBranchTest));
+			CheckPc(resume);
+			// Still due (or due again): the next test must see it.
+			f.call(kFnBranchDue);
+			f.if_unlikely();
+			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			f.end();
+			if (m_chk_ok)
+			{
+				f.i32_const(0);
+				f.local_set(m_chk);
+			}
+			InvalidateAll();
+			Reconcile(saved_regs);
+			f.end();
+			if (m_pending || m_cyc_dirty)
+				m_cyc_dirty = true;
+			m_test_due = false;
+			m_chk_set = false;
 		}
 
 		// The delay slot of a taken branch: cpuRegs.branch is set, and PC and code are those execI() leaves.
@@ -3763,34 +4046,30 @@ namespace
 				const u32 saved_pending = m_pending;
 				const bool saved_dirty = m_cyc_dirty;
 				const RegState saved_regs = Regs();
+				const bool saved_test = m_test_due, saved_chk = m_chk_set;
+				if (LeanBranch(pc, target))
+				{
+					EmitLeanTaken(pc, target, target == btarget && SpinClassOf(d.kind) == SpinClass::Branch ? AddSpinSite(pc, btarget) : -1);
+					m_pending = saved_pending;
+					m_cyc_dirty = saved_dirty;
+					Regs() = saved_regs;
+					m_test_due = saved_test;
+					m_chk_set = saved_chk;
+					return;
+				}
 				EmitDelaySlot(pc + 4);
 				FlushCycles();
 				WritebackAll();
 				EmitBranchEnd(target);
 				if (const s32 site = target == btarget && SpinClassOf(d.kind) == SpinClass::Branch ? AddSpinSite(pc, btarget) : -1;
 					site >= 0)
-				{
-					// The site's wait (s_spin_wait) counted down here; SpinTry() when it is 0.
-					const u32 wait = static_cast<u32>(reinterpret_cast<uptr>(&s_spin_wait[site]));
-					f.i32_const(0);
-					f.i32_load(wait);
-					f.if_();
-					f.i32_const(0);
-					f.i32_const(0);
-					f.i32_load(wait);
-					f.i32_const(1);
-					f.i32_sub();
-					f.i32_store(wait);
-					f.else_();
-					f.i32_const(site);
-					f.i32_const(static_cast<s32>(FnIndex(&SpinTry)));
-					f.call_indirect(m_tiv, 0);
-					f.end();
-				}
+					EmitSpinTry(site, false);
 				Leave(target, false);
 				m_pending = saved_pending;
 				m_cyc_dirty = saved_dirty;
 				Regs() = saved_regs;
+				m_test_due = saved_test;
+				m_chk_set = saved_chk;
 			};
 
 			switch (d.kind)
@@ -3863,7 +4142,9 @@ namespace
 			// BC1FL/BC1TL not taken skip the delay slot without the branch test (FPU.cpp, BC1L).
 			const bool tests = (likely && !fpu) || d.kind == Kind::BEQ || d.kind == Kind::BNE;
 			const u32 resume = likely ? pc + 8 : pc + 4;
-			if (tests)
+			if (tests && LeanTests())
+				EmitLeanTest(resume, code);
+			else if (tests)
 			{
 				// The interpreter's PC is pc + 4 here, or pc + 8 once a likely branch skipped its delay slot.
 				f.i32_const(0);
@@ -3981,6 +4262,12 @@ namespace
 		u64 m_vmap_raw;
 		bool m_deferred;
 		const CodeSnapshot* m_snap; // what a block built on another thread reads (CompileJob), else null
+		bool m_lean_slot = false; // emitting a lean branch's delay slot
+		u32 m_lean_target = 0;
+		bool m_test_due = true; // an event may be due that no test has seen: at the block's start, after a call
+		bool m_chk_set = false; // ... or on a slow path, which sets m_chk
+		bool m_chk_ok = false;
+		u32 m_chk = 0;
 		u32* m_checked; // the page generation this block's code was last compared at
 		std::unique_ptr<u32[]> m_cmp_desc; // CompareCode()'s descriptor, kept by the module (Group::cmp_descs)
 		u32 m_region_start = 0, m_region_words = 0; // the words its entry checks compare
@@ -4304,6 +4591,108 @@ namespace
 		return f;
 	}
 
+	// The end of a taken branch whose usual case needs nothing from C++ (LeanBranch()): (target, cycles) -> i32, with
+	// `cycles` those not in cpuBlockCycles yet. The steps of EmitBranchEndFunction(). 0; 1 when an event test ran; 2
+	// (`reg`: the target is a register's) for the target of the last branch too, with nothing done.
+	Function EmitLeanEndFunction(u32 type_v_v, bool reg)
+	{
+		Function f(2);
+		const u32 target = 0, cyc = 1;
+		const u32 extra = f.local(ValType::I32), tmp = f.local(ValType::I32);
+		const u32 bc = Addr(intJitBlockCycles());
+		f.i32_const(0);
+		f.i32_load(Addr(intJitLastBranchTo()));
+		f.local_get(target);
+		f.i32_eq();
+		f.if_();
+		f.i32_const(0);
+		f.i32_load(Addr(&EmuConfig.Speedhacks.bitset));
+		f.i32_const(static_cast<s32>(WaitLoopBit()));
+		f.i32_and();
+		f.if_();
+		if (reg)
+		{
+			f.i32_const(2);
+			f.return_();
+		}
+		else
+		{
+			f.i32_const(1);
+			f.local_set(extra); // the cycles are updated twice
+		}
+		f.end();
+		f.end();
+		f.i32_const(0);
+		f.local_get(target);
+		f.i32_store(Addr(intJitLastBranchTo()));
+		f.i32_const(0);
+		f.local_get(target);
+		f.i32_store(Addr(&cpuRegs.pc));
+		f.i32_const(0);
+		f.i32_load(bc);
+		f.local_get(cyc);
+		f.i32_add();
+		f.local_set(cyc);
+		f.i32_const(0);
+		f.i32_load8_s(Addr(&EmuConfig.Speedhacks.EECycleRate));
+		f.if_unlikely();
+		f.i32_const(0);
+		f.local_get(cyc);
+		f.i32_store(bc);
+		f.local_get(extra);
+		f.if_();
+		f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
+		f.call_indirect(type_v_v, 0);
+		f.end();
+		f.i32_const(static_cast<s32>(FnIndex(&intUpdateCPUCycles)));
+		f.call_indirect(type_v_v, 0);
+		f.else_();
+		// max(cycles >> 3, 1), and 1 more for the second update, of the 0 to 7 left
+		f.i32_const(0);
+		f.i32_const(0);
+		f.i64_load(Addr(&cpuRegs.cycle));
+		f.local_get(cyc);
+		f.i32_const(3);
+		f.i32_shr_u();
+		f.local_tee(tmp);
+		f.i32_const(1);
+		f.local_get(tmp);
+		f.select();
+		f.local_get(extra);
+		f.i32_add();
+		f.i64_extend_i32_u();
+		f.i64_add();
+		f.i64_store(Addr(&cpuRegs.cycle));
+		f.i32_const(0);
+		f.local_get(cyc);
+		f.i32_const(7);
+		f.i32_and();
+		f.i32_store(bc);
+		f.end();
+		EmitBranchDue(f);
+		f.if_unlikely();
+		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+		f.call_indirect(type_v_v, 0);
+		f.i32_const(1);
+		f.return_();
+		f.end();
+		f.i32_const(0);
+		return f;
+	}
+
+	// SideExit() or SideExitSlot(), and on to the block at the new PC. (pc, cycles, count or target) -> i32.
+	Function EmitSideExitFunction(u32 type_iii_v, void (*fn)(u32, u32, u32), size_t* lookup)
+	{
+		Function f(3);
+		f.local_get(0);
+		f.local_get(1);
+		f.local_get(2);
+		f.i32_const(static_cast<s32>(FnIndex(fn)));
+		f.call_indirect(type_iii_v, 0);
+		*lookup = f.return_call_patchable();
+		return f;
+	}
+
 	// The dispatcher's lookup in wasm (Execute()), for linked exits: tail-calls the compiled block at cpuRegs.pc,
 	// or returns 0 to the dispatcher when cpuBlockCycles calls for its event test or there is no block.
 	Function EmitLookup(u32 type_v_i)
@@ -4508,10 +4897,26 @@ namespace
 		const u32 nblocks = static_cast<u32>(pcs.size());
 		m.add_function(t_i_v, EmitBranchEndFunction(t_v_v, t_i_v));
 		m.add_function(t_v_i, EmitBranchDueFunction());
+		const u32 t_ii_i = m.type({ValType::I32, ValType::I32}, {ValType::I32});
+		m.add_function(t_ii_i, EmitLeanEndFunction(t_v_v, false));
+		m.add_function(t_ii_i, EmitLeanEndFunction(t_v_v, true));
+		const u32 t_iii_v = m.type({ValType::I32, ValType::I32, ValType::I32}, {});
+		const u32 t_iii_i = m.type({ValType::I32, ValType::I32, ValType::I32}, {ValType::I32});
+		for (void (*fn)(u32, u32, u32) : {&SideExit, &SideExitSlot})
+		{
+			size_t at;
+			Function side = EmitSideExitFunction(t_iii_v, fn, &at);
+			side.patch_func(at, kFnFirstBlock + static_cast<u32>(pcs.size())); // the lookup
+			m.add_function(t_iii_i, side);
+		}
 		if (EEJit::g_stats)
 		{
 			m.name_function(kFnBranchEnd, "ee_branch_end");
 			m.name_function(kFnBranchDue, "ee_branch_due");
+			m.name_function(kFnLeanEnd, "ee_lean_end");
+			m.name_function(kFnLeanEndReg, "ee_lean_end_reg");
+			m.name_function(kFnSideExit, "ee_side_exit");
+			m.name_function(kFnSideExitSlot, "ee_side_exit_slot");
 		}
 		for (u32 i = 0; i < nblocks; i++)
 		{

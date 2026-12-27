@@ -31,7 +31,7 @@ namespace EEJit
 
 	// Statistics (-eejit-stats): counts executions of the instructions that fall back to the interpreter.
 	extern bool g_stats;
-	extern u32 g_dbgmask; // debugging: COP2 kinds (bit per EEJit.cpp C2 value, 0x10000 LQC2/SQC2) left to the interpreter
+	extern u32 g_dbgmask; // debugging: COP2 kinds (bit per EEJit.cpp C2 value, 0x10000 LQC2/SQC2) left to the interpreter; 0x2000000, 0x4000000, 0x8000000: parts of the JIT off (EEJit.cpp, SideExits())
 	// Idle loops (EEJit.cpp): iterations that change nothing are skipped up to the next event (-eejit-spin 0: off).
 	extern bool g_spin;
 	void PrintStats();
@@ -92,6 +92,7 @@ u32* intJitBlockCycles();
 u32* intJitLastBranchTo();
 bool* intJitBiosHooksActive();
 void intJitExecOne();
+void intJitExecInstruction(); // without the straight-line event test
 void intJitBranchEnd(u32 target);
 void intJitBranchTest();
 void intJitStraightLineTest();

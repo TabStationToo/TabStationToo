@@ -213,6 +213,12 @@ namespace WasmJit
 			m_body.byte(type);
 			m_depth++;
 		}
+		// A br_if that is rarely taken (also a branch hint).
+		void br_if_unlikely(u32 depth)
+		{
+			m_hints.emplace_back(static_cast<u32>(m_body.data.size()), 0);
+			br_if(depth);
+		}
 		// An if whose condition is rarely true (the branch hinting proposal's metadata.code.branch_hint section):
 		// engines that read it keep the code inside out of the way, with the spills a call there needs.
 		void if_unlikely(u8 type = kVoid)
