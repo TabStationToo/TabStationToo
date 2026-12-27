@@ -55,7 +55,9 @@ __fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only) {
 		return;
 	}
 
-	if(!EmuConfig.Cpu.Recompiler.EnableEE)
+	// Use CHECK_EEREC rather than EnableEE: on ARCH_WASM the EE always runs through
+	// intCpu/EEJit (accumulating cycles in cpuBlockCycles) even though EnableEE stays true.
+	if (!CHECK_EEREC)
 		intUpdateCPUCycles();
 
 	u64 startcycle = cpuRegs.cycle;
@@ -104,7 +106,7 @@ static __fi void _vu0SyncFinish(bool interlocked)
 		!(VU0.VI[REG_FBRST].UL & 0xc) && VU0Jit::CanTrackWindow())
 	{
 		// vu0Sync()
-		if (!EmuConfig.Cpu.Recompiler.EnableEE)
+		if (!CHECK_EEREC)
 			intUpdateCPUCycles();
 		const s32 runCycles = (s64)(cpuRegs.cycle - VU0.cycle);
 		if (runCycles >= 0)
@@ -118,7 +120,7 @@ static __fi void _vu0SyncFinish(bool interlocked)
 				return; // _vu0FinishMicro() finds VU0 stopped
 
 			// _vu0FinishMicro(): its Execute() would have left nextBlockCycles from this cpuRegs.cycle.
-			if (!EmuConfig.Cpu.Recompiler.EnableEE)
+			if (!CHECK_EEREC)
 				intUpdateCPUCycles();
 			const u64 startcycle = cpuRegs.cycle;
 			VU0.nextBlockCycles = (VU0.cycle - cpuRegs.cycle) + 1;
