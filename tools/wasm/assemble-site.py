@@ -8,8 +8,8 @@ Copies the page (every file in pcsx2-wasm/web/), the emulator (pcsx2-wasm.js, .w
 the disc library's title index (game-titles.tsv) from a build's bin/ directory into an empty output directory, and nothing else: no headless runner,
 no GS runner, no test or dev files. Then:
 
-- Stamps a build id, a hash of every file's content, into index.html: app.js, style.css,
-  isolation.js and icons.svg are loaded with ?v=<id>, and app.js gives the same id to everything it
+- Stamps a build id, a hash of every file's content, into index.html: its scripts, its style sheets
+  and icons.svg are loaded with ?v=<id>, and app.js gives the same id to everything it
   loads (pcsx2-wasm.js/.wasm/.data, disc-worker.js). A browser that still caches an older deploy
   therefore never mixes its files with this one's. coi-serviceworker.js keeps its plain URL: a
   service worker is identified by its script's URL, and a new URL on every deploy would install it
@@ -67,8 +67,12 @@ DATA_PACKAGE_PREFIX = "/resources/"
 STAMPED = (  # (attribute value in index.html, how many times it must appear)
     ('src="isolation.js"', 1),
     ('src="app.js"', 1),
+    ('src="wheel.js"', 1),
     ('href="style.css"', 1),
     ('href="library/disc-library.css"', 1),
+    ('href="library/console-bar.css"', 1),
+    ('href="library/console-pads.css"', 1),
+    ('href="library/console-tv.css"', 1),
     ('src="library/player-library.js"', 1),
 )
 
