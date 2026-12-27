@@ -31,6 +31,7 @@
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
+#include "wasm/EEJit.h"
 #endif
 
 #include "GS/GSVector.h"
@@ -1210,6 +1211,9 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 		else
 			vmv = VTLBVirtual(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS], paddr, vaddr);
 
+#ifdef ARCH_WASM
+		EEJit::NoteMapping(vaddr >> VTLB_PAGE_BITS);
+#endif
 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
 		if (vtlbdata.ppmap)
 		{
@@ -1247,6 +1251,9 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 	uptr bu8 = (uptr)buffer;
 	while (size > 0)
 	{
+#ifdef ARCH_WASM
+		EEJit::NoteMapping(vaddr >> VTLB_PAGE_BITS);
+#endif
 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual::fromPointer(bu8, vaddr);
 		vaddr += VTLB_PAGE_SIZE;
 		bu8 += VTLB_PAGE_SIZE;
@@ -1263,6 +1270,9 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 
 	while (size > 0)
 	{
+#ifdef ARCH_WASM
+		EEJit::NoteMapping(vaddr >> VTLB_PAGE_BITS);
+#endif
 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
 		vaddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;

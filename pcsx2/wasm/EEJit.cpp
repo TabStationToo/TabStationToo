@@ -229,11 +229,14 @@ namespace
 	constexpr u32 kFnSideExitSlot = 5; // ... in a taken branch's delay slot
 	constexpr u32 kFnFirstBlock = 6;
 
+	struct EntryDesc;
 	struct Group
 	{
+		~Group();
 		WasmJit::LoadedFunction first; // module and instance handles
 		std::unique_ptr<u32[]> checked; // per block: the page generation its code was last compared at
 		std::vector<std::unique_ptr<u32[]>> cmp_descs; // the blocks' CompareCode() descriptors
+		std::vector<std::unique_ptr<EntryDesc>> entry_descs; // ... or CheckEntry()'s
 		std::vector<int> slots;
 		int live = 0;
 	};
@@ -250,6 +253,7 @@ namespace
 
 	// Statistics.
 	u64 s_dispatches = 0; // blocks called by the C++ dispatcher
+	u64 s_remaps = 0, s_entry_checks = 0, s_entry_remapped = 0; // NoteMapping(), CheckEntry()
 	u64 s_blocks_compiled = 0, s_groups_compiled = 0, s_invalidations = 0, s_flushes = 0, s_interp_steps = 0;
 	u64 s_compile_ns = 0, s_max_module_ns = 0, s_wasm_bytes = 0;
 	std::atomic<u64> s_guest_instrs{0}, s_native_instrs{0}; // also counted by the code generation thread
@@ -297,6 +301,63 @@ namespace
 		for (u32 i = 0; i < desc[1]; i++)
 			diff |= host[i] ^ desc[3 + i];
 		desc[2] = diff;
+	}
+
+	// The checks of a block's entry that rarely run (EmitEntry()): when its page was written, when its mapping changed,
+	// and the first time.
+	struct EntryDesc
+	{
+		u64 vmap_raw;
+		u32* checked; // the page's generation when the block's code was last compared
+		u32 vpage; // guest page
+		u32 host;
+		u32 words;
+		u32 result; // 1: the block is out of date
+		u32 warm_turns; // of the loop that uses up V8's tiering budget: kWarmTurns the first time, then 0
+		bool ran = false;
+		std::unique_ptr<u32[]> code; // the words the block was compiled from
+	};
+
+	// Never a page's generation in practice: the block has not run yet.
+	constexpr u32 kNeverChecked = 0xffffffffu;
+
+	// V8 compiles a function with its baseline compiler (Liftoff) first and optimizes it once about 13 MB of its code
+	// have run (--wasm-tiering-budget): for a block of a few instructions that is minutes. Until then it is two to
+	// three times the size, and a game that runs thousands of blocks a frame no longer fits the CPU's caches. The
+	// budget is charged at a loop's backward branch by the bytes from the loop's start, code jumped over included, so
+	// a short loop over a stretch of code that never runs uses most of it (about 0.1 ms, once per block). About 1 MB
+	// is left, so that blocks that hardly run are not optimized for nothing.
+	constexpr u32 kWarmTurns = 13500;
+	constexpr u32 kWarmOps = 16;
+	bool s_warm_tier = false; // the engine is V8
+
+	Group::~Group() = default;
+
+	void CheckEntry(EntryDesc* desc)
+	{
+		s_entry_checks++;
+		desc->warm_turns = 0;
+		desc->result = 1;
+		if (vtlbdata.vmap[desc->vpage].raw() != desc->vmap_raw)
+		{
+			s_entry_remapped++;
+			return;
+		}
+		// Before the compare: a write during it zeroes the generation again.
+		const u32 gen = CodeWrites::Current(desc->host >> 12);
+		const u32* host = reinterpret_cast<const u32*>(static_cast<uptr>(desc->host));
+		u32 diff = 0;
+		for (u32 i = 0; i < desc->words; i++)
+			diff |= host[i] ^ desc->code[i];
+		if (diff)
+			return;
+		*desc->checked = gen;
+		desc->result = 0;
+		if (!desc->ran)
+		{
+			desc->ran = true;
+			desc->warm_turns = s_warm_tier ? kWarmTurns : 0;
+		}
 	}
 
 	// Side exits: a block leaves for good where a memory access is not one of directly mapped, aligned memory. The
@@ -1562,6 +1623,86 @@ namespace
 		static bool LeanTests() { return !(EEJit::g_dbgmask & 0x4000000) && !EEJit::g_trace; }
 		// To the slow path: rare, so the engine moves it out of the way of the code that runs.
 		void SlowIf(u32 depth) { m_fn.br_if_unlikely(depth); }
+
+		static bool ShortEntries() { return !(EEJit::g_dbgmask & 0x10000000) && s_link; }
+
+		// The block's entry: one compare, of the generation its page has (CodeWrites.h; a change of the page's mapping
+		// also gives it a new one, NoteMapping()) with the one it had when the code was last compared. Everything else
+		// is after the block's code (EmitEntryEnd()), which SlowIf(0) here goes to. False if the block is not
+		// in one host page: EmitEntryChecks() then.
+		bool EmitEntry(u32 start, u32 end)
+		{
+			const u32 host = Addr(m_host_addr) + (start - m_page);
+			const u32 page = host >> 12;
+			if (!ShortEntries() || page != (host + (end - start) - 1) >> 12)
+				return false;
+			m_region_start = start;
+			m_region_words = (end - start) >> 2;
+			m_tracked = true;
+			if (!m_deferred)
+				CodeWrites::AddCodePage(page);
+			*m_checked = kNeverChecked;
+			m_entry_desc = std::make_unique<EntryDesc>();
+			m_entry_desc->vmap_raw = m_vmap_raw;
+			m_entry_desc->checked = m_checked;
+			m_entry_desc->vpage = m_page >> 12;
+			m_entry_desc->host = host;
+			m_entry_desc->words = m_region_words;
+			m_entry_desc->code.reset(new u32[m_region_words]);
+			std::memcpy(m_entry_desc->code.get(), &m_host[(start - m_page) >> 2], m_region_words * 4);
+			Function& f = m_fn;
+			f.block();
+			f.i32_const(0);
+			f.i32_load(Addr(&CodeWrites::g_gen[page]));
+			f.i32_const(0);
+			f.i32_load(Addr(m_checked));
+			f.i32_ne();
+			SlowIf(0);
+			return true;
+		}
+
+		void EmitEntryEnd(u32 start)
+		{
+			Function& f = m_fn;
+			f.i32_const(0);
+			f.return_();
+			f.end();
+			f.i32_const(static_cast<s32>(Addr(m_entry_desc.get())));
+			f.i32_const(static_cast<s32>(FnIndex(&CheckEntry)));
+			f.call_indirect(m_tiv, 0);
+			f.i32_const(0);
+			f.i32_load(Addr(&m_entry_desc->result));
+			f.if_();
+			f.i32_const(1);
+			f.return_();
+			f.end();
+			if (s_warm_tier && !(EEJit::g_dbgmask & 0x20000000))
+			{
+				f.i32_const(0);
+				f.i32_load(Addr(&m_entry_desc->warm_turns));
+				f.local_tee(m_a);
+				f.if_();
+				const u32 junk = f.local(ValType::V128);
+				f.loop();
+				f.block();
+				f.i32_const(1); // always; V8's optimizing compiler drops the code after it, its baseline one does not
+				f.br_if(0);
+				f.local_get(junk);
+				for (u32 i = 0; i < kWarmOps; i++)
+					f.simd(WasmJit::Simd::I8x16Popcnt);
+				f.local_set(junk);
+				f.end();
+				f.local_get(m_a);
+				f.i32_const(1);
+				f.i32_sub();
+				f.local_tee(m_a);
+				f.br_if(0);
+				f.end();
+				f.end();
+			}
+			// Again from the start, which passes now.
+			m_links.push_back({f.return_call_patchable(), start});
+		}
 
 		void EmitEntryChecks(u32 start, u32 end)
 		{
@@ -3880,7 +4021,7 @@ namespace
 			}
 			f.local_get(m_a);
 			f.if_unlikely();
-			Leave(target, false);
+			m_links.push_back({f.return_call_patchable(), kAnyPc});
 			f.end();
 			m_links.push_back({f.return_call_patchable(), target});
 		}
@@ -4185,7 +4326,9 @@ namespace
 		{
 			Function& f = m_fn;
 			const u32 end = Scan(start);
-			EmitEntryChecks(start, end);
+			const bool short_entry = EmitEntry(start, end);
+			if (!short_entry)
+				EmitEntryChecks(start, end);
 			RefreshFactor();
 			if (EEJit::g_stats && s_block_stats < kMaxBlockStats)
 			{
@@ -4250,6 +4393,8 @@ namespace
 				EmitInstruction(pc, code, d, false);
 				pc += 4;
 			}
+			if (short_entry)
+				EmitEntryEnd(start);
 			f.i32_const(0);
 			return f;
 		}
@@ -4270,6 +4415,7 @@ namespace
 		u32 m_chk = 0;
 		u32* m_checked; // the page generation this block's code was last compared at
 		std::unique_ptr<u32[]> m_cmp_desc; // CompareCode()'s descriptor, kept by the module (Group::cmp_descs)
+		std::unique_ptr<EntryDesc> m_entry_desc; // ... or CheckEntry()'s
 		u32 m_region_start = 0, m_region_words = 0; // the words its entry checks compare
 		bool m_tracked = false; // ... skipping the compare when the page was not written (CodeWrites.h)
 
@@ -4781,6 +4927,7 @@ namespace
 		std::vector<u32> pcs;
 		std::unique_ptr<u32[]> checked;
 		std::vector<std::unique_ptr<u32[]>> cmp_descs;
+		std::vector<std::unique_ptr<EntryDesc>> entry_descs;
 		struct Region
 		{
 			u32 pc, words;
@@ -4941,7 +5088,10 @@ namespace
 		if (EEJit::g_stats)
 			m.name_function(lookup, "ee_lookup");
 		for (const auto& bc : blocks)
+		{
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
+			out->entry_descs.push_back(std::move(bc->m_entry_desc));
+		}
 		blocks.clear();
 		out->bytes = m.finish();
 		out->checked = std::move(checked);
@@ -4970,7 +5120,8 @@ namespace
 				continue;
 			const u32 page = static_cast<u32>(reinterpret_cast<uptr>(r.host)) >> 12;
 			CodeWrites::AddCodePage(page);
-			build.checked[i] = CodeWrites::Current(page);
+			if (!build.entry_descs[i]) // else kNeverChecked
+				build.checked[i] = CodeWrites::Current(page);
 		}
 		const std::vector<u8>& bytes = build.bytes;
 		const std::vector<u32>& pcs = build.pcs;
@@ -4979,6 +5130,7 @@ namespace
 		auto g = std::make_unique<Group>();
 		g->checked = std::move(build.checked);
 		g->cmp_descs = std::move(build.cmp_descs);
+		g->entry_descs = std::move(build.entry_descs);
 		const int module = wasmjit_compile(bytes.data(), bytes.size());
 		const int instance = module > 0 ? wasmjit_instantiate(module) : 0;
 		if (module <= 0 || instance <= 0)
@@ -5331,6 +5483,18 @@ namespace
 	}
 } // namespace
 
+void EEJit::NoteMapping(u32 vpage)
+{
+	if (!s_pages[vpage])
+		return;
+	const VTLBVirtual old = vtlbdata.vmap[vpage];
+	const u32 vaddr = vpage << VTLB_PAGE_BITS;
+	if (old.isHandler(vaddr))
+		return;
+	s_remaps++;
+	CodeWrites::g_gen[old.assumePtr(vaddr) >> 12] = 0;
+}
+
 void EEJit::RequestFlush()
 {
 	s_flush_requested = true;
@@ -5358,6 +5522,13 @@ void EEJit::Execute()
 		return wasmjit_validate(bytes.data(), bytes.size()) != 0;
 	}();
 	s_link = can_link && g_link;
+	static const bool v8 = [] {
+		char* const engine = wasmjit_engine();
+		const bool found = std::strstr(engine, "V8 ") || std::strstr(engine, "Chrome/");
+		std::free(engine);
+		return found;
+	}();
+	s_warm_tier = v8;
 
 	s_running = true;
 	u32* const block_cycles = intJitBlockCycles();
@@ -5493,6 +5664,9 @@ void JitHeat::Spend(u64 ns)
 
 void EEJit::PrintStats()
 {
+	Console.WriteLn("EE JIT: entries checked %llu times, %llu found another mapping; %llu pages with blocks were remapped",
+		static_cast<unsigned long long>(s_entry_checks), static_cast<unsigned long long>(s_entry_remapped),
+		static_cast<unsigned long long>(s_remaps));
 	CodeWrites::PrintStats();
 	Console.WriteLn("EE JIT: %s, %llu blocks in %llu modules (%llu KB of wasm, %.1f ms to build and compile, at most %.1f ms for one), "
 					"%llu invalidations, %llu flushes, %llu interpreted steps; %llu of %llu instructions native",

@@ -81,6 +81,7 @@ namespace WasmJit
 		V128Xor = 0x51,
 		V128Bitselect = 0x52,
 		V128AnyTrue = 0x53,
+		I8x16Popcnt = 0x62,
 		V128Load32Lane = 0x56,
 		V128Store32Lane = 0x5a,
 		I8x16Bitmask = 0x64,

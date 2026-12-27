@@ -45,6 +45,9 @@ namespace EEJit
 	// Drops every compiled block (on the next Execute(), on the EE thread). Called on VM reset.
 	void RequestFlush();
 
+	// Before the vtlb entry of a guest page changes (vtlb.cpp): the blocks compiled from the page check it again.
+	void NoteMapping(u32 vpage);
+
 	// Code lists (EEJit.cpp, "Code lists"): the JIT logs each block it compiles (its PC and a hash of its first
 	// words); a list from an earlier run of the same game, handed back, makes those blocks compile the first time
 	// they run instead of after JitHeat::ee.threshold runs on the interpreter, and when the frame limiter has time
