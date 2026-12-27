@@ -31,7 +31,7 @@
 		return;
 
 	const LOGITECH = 0x046d;
-	const PREF_KEY = 'tabstation.usb'; // [{ type, pid, binds }] per port
+	const PREF_KEY = 'pcsx2web.usb'; // [{ type, pid, binds }] per port
 	const POLL_MS = 2; // the browser clamps it to about 4 ms
 	const RESEND_MS = 1000; // every input again, so a newly plugged emulated wheel gets the held state
 	const LIVE_MS = 100;
@@ -87,8 +87,9 @@
 	const NUM_CIDS = 22;
 
 	// What each emulated wheel has (PCSX2's bindings for it, usb-pad.cpp GetWheelBindings), where it differs from the
-	// drawing: only the Driving Force Pro has the gear stick (its buttons 12 and 13, + and −); the Driving Force has no L3/R3; the GT Force only paddles and four buttons, in its own order (the
-	// paddles first, as the real one reports them).
+	// drawing: only the Driving Force Pro has the gear stick (its buttons 12 and 13, + and −); the Driving Force has
+	// no L3/R3; the GT Force only paddles and four buttons, in its own order (the paddles first, as the real one
+	// reports them).
 	const MODEL_INPUTS = {
 		0: { hidden: new Set(['L3', 'R3', 'ShiftMinus', 'ShiftPlus']) },
 		3: {
@@ -160,7 +161,9 @@
 	const ports = [newPort(0), newPort(1)];
 	const keysDown = new Set();
 	let menuPort = 0; // the port the menu shows
+	let pressedOpen = -1; // the port whose menu was open when its socket was pressed
 	let listen = null; // { port, at, all, base, armed, since, rest: Map(gamepad id -> axes), pressed: Map(gamepad id -> buttons) }
+	let loop = 0; // tick()'s timer, only while there is a wheel to play
 	let lastState = 0;
 	let lastLive = 0;
 	let cableKey = '';
@@ -334,7 +337,7 @@
 			send(p, cmd);
 	}
 
-	// The first output report and its size, from the descriptor.
+	// The first output report and its size, from the descriptor; null without one.
 	function outputReport(dev) {
 		const walk = (cols) => {
 			for (const c of cols) {
@@ -348,7 +351,18 @@
 			}
 			return null;
 		};
-		return walk(dev.collections || []) || { id: 0, bytes: 7 };
+		return walk(dev.collections || []);
+	}
+
+	// A wheel can show up as several HID interfaces, all with the same product id. The classic commands go to the one
+	// with an output report, first of all one whose report has no id, as these wheels' own. Needs proper testing on
+	// wheels with more than one interface.
+	function commandInterface(list) {
+		const rank = (dev) => {
+			const out = outputReport(dev);
+			return !out ? 0 : out.id ? 1 : 2;
+		};
+		return [...list].sort((a, b) => rank(b) - rank(a))[0];
 	}
 
 	// Makes dev port p's FFB device. False (with p.message saying why) when it cannot take the classic commands.
@@ -371,7 +385,7 @@
 			await dev.open();
 		if (p.dev && p.dev !== dev)
 			disconnect(p);
-		const out = outputReport(dev);
+		const out = outputReport(dev) || { id: 0, bytes: 7 };
 		Object.assign(p, { dev, model, outReportId: out.id, outBytes: out.bytes, forwarded: 0, blocked: 0, message: '',
 			savedPid: dev.productId });
 		savePrefs();
@@ -419,7 +433,7 @@
 		try {
 			const list = await navigator.hid.requestDevice({ filters: [{ vendorId: LOGITECH }] });
 			if (list.length)
-				await useDevice(p, list[0]);
+				await useDevice(p, commandInterface(list));
 		} catch (err) {
 			p.message = `Could not open it: ${err.message}`;
 		}
@@ -435,8 +449,8 @@
 			for (const p of ports) {
 				if (p.dev || !p.savedPid)
 					continue;
-				const dev = list.find((d) => d.vendorId === LOGITECH && d.productId === p.savedPid &&
-					!ports.some((o) => o.dev === d));
+				const dev = commandInterface(list.filter((d) => d.vendorId === LOGITECH && d.productId === p.savedPid &&
+					!ports.some((o) => o.dev === d)));
 				if (dev)
 					await useDevice(p, dev);
 			}
@@ -658,8 +672,19 @@
 		}
 	}
 
+	// Keys that write somewhere (a memory card's name) do not play the wheel.
+	function isTyping(e) {
+		const el = e.target;
+		return el instanceof Element && (el.isContentEditable ||
+			el.matches('textarea, select, input:not([type="radio"], [type="checkbox"], [type="range"])'));
+	}
+
 	function onKeyDown(e) {
 		if (listen) {
+			if (e.key === 'Tab') {
+				stopListening(''); // and focus moves on
+				return;
+			}
 			e.preventDefault();
 			e.stopImmediatePropagation();
 			if (e.code === 'Escape')
@@ -668,7 +693,8 @@
 				bindNow({ kind: 'key', code: e.code });
 			return;
 		}
-		keysDown.add(e.code);
+		if (!isTyping(e))
+			keysDown.add(e.code);
 	}
 
 	// ------------------------------------------------------------------ the wheels under the controllers
@@ -880,9 +906,13 @@
 	}
 
 	function openMenu(index) {
+		// The press itself already closed the open menu (a click outside it): the click must not open it again.
+		const pressed = pressedOpen === index;
+		pressedOpen = -1;
 		const wasOpen = menuOpen();
-		if (wasOpen && menuPort === index) {
-			els.menu.hidePopover();
+		if (pressed || (wasOpen && menuPort === index)) {
+			if (wasOpen)
+				els.menu.hidePopover();
 			return;
 		}
 		menuPort = index;
@@ -897,7 +927,21 @@
 
 	// ------------------------------------------------------------------ the loop
 
+	// Without a wheel in either port there is nothing to read or send, so nothing polls. After the last one is pulled
+	// out it runs until the core knows its port is empty.
+	const loopNeeded = () => ports.some((p) => p.type >= 0 || (p.appliedType !== null && p.appliedType >= 0));
+
+	function startLoop() {
+		if (!loop && loopNeeded())
+			loop = setInterval(tick, POLL_MS);
+	}
+
 	function tick() {
+		if (!loopNeeded()) {
+			clearInterval(loop);
+			loop = 0;
+			return;
+		}
 		const M = module();
 		const pads = gamepadList();
 		if (listen)
@@ -936,8 +980,20 @@
 
 	function wire() {
 		loadPrefs();
-		for (const btn of els.buttons)
-			btn.addEventListener('click', () => openMenu(Number(btn.dataset.usb) - 1));
+		els.buttons.forEach((btn, index) => {
+			btn.addEventListener('pointerdown', () => {
+				pressedOpen = menuOpen() && menuPort === index ? index : -1;
+			});
+			btn.addEventListener('click', () => openMenu(index));
+		});
+		els.menu.addEventListener('focusout', (e) => {
+			if (e.relatedTarget && !els.menu.contains(e.relatedTarget) && menuOpen())
+				els.menu.hidePopover(); // Tab left it
+		});
+		document.addEventListener('pointerdown', (e) => {
+			if (listen && !ports[listen.port].unit?.el.contains(e.target))
+				stopListening(''); // a click elsewhere
+		}, true);
 		els.menu.addEventListener('toggle', (e) => {
 			if (e.newState === 'closed')
 				for (const b of els.buttons)
@@ -949,6 +1005,7 @@
 					return;
 				const p = ports[menuPort];
 				p.type = Number(r.value);
+				p.note = ''; // it may name a control the new wheel does not have
 				if (p.type < 0) { // unplugged: the FFB device is let go, back as it was
 					disconnect(p);
 					p.savedPid = 0;
@@ -957,6 +1014,7 @@
 					stopForces(p); // the old wheel is unplugged from the game
 				savePrefs();
 				render();
+				startLoop();
 			});
 		}
 		if ('hid' in navigator) {
@@ -984,7 +1042,7 @@
 		window.addEventListener('pagehide', () => ports.forEach(disconnect));
 		render();
 		requestAnimationFrame(() => requestAnimationFrame(() => $('usb-cables').classList.add('live')));
-		setInterval(tick, POLL_MS);
+		startLoop();
 		reconnect();
 	}
 

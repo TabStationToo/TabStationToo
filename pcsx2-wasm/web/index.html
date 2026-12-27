@@ -23,6 +23,7 @@
 <link rel="stylesheet" href="library/console-pads.css">
 <link rel="stylesheet" href="library/console-tv.css">
 <script src="app.js" defer></script>
+<!-- The racing wheels on the USB ports (UI-SPEC.md §20). -->
 <script src="wheel.js" defer></script>
 <!-- The disc library (UI-SPEC.md §15): a module, after app.js, which it talks to through
      window.PCSX2WebLibrary. It is the one part of the page that reaches another origin (disc art). -->
@@ -606,8 +607,6 @@ Cross-Origin-Embedder-Policy: require-corp</pre>
   </g>
 </svg>
 
-<!-- A controller, drawn as a wireframe like the console (600 × 310 units) and without any maker's marks. app.js
-     lays a button over each control, showing the key or gamepad control that plays it. -->
 <!-- A racing wheel, a generic one drawn like the controllers (600 × 310 units, the same frame): the rim with its
      spokes, hub buttons and paddles, and two pedals. wheel.js lays a button over each control, showing what plays it. -->
 <template id="wheel-template">
@@ -654,8 +653,6 @@ Cross-Origin-Embedder-Policy: require-corp</pre>
           <rect class="p-part" x="364" y="240" width="32" height="30" rx="6"/>
           <path class="p-line" d="M380 244 V266"/>
           <circle class="p-key" cx="380" cy="255" r="7"/>
-          <text class="p-name" x="406" y="232">-</text>
-          <text class="p-name" x="406" y="286">+</text>
         </g>
         <!-- the pedals: brake, gas -->
         <rect class="p-part" x="420" y="110" width="170" height="185" rx="8"/>
@@ -686,6 +683,8 @@ Cross-Origin-Embedder-Policy: require-corp</pre>
   </section>
 </template>
 
+<!-- A controller, drawn as a wireframe like the console (600 × 310 units) and without any maker's marks. app.js
+     lays a button over each control, showing the key or gamepad control that plays it. -->
 <template id="pad-template">
   <section class="pad-unit">
     <div class="pad-art">
