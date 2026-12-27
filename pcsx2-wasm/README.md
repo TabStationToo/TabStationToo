@@ -272,6 +272,10 @@ pad through `pcsx2web_test_pad_state`:
 node tools/wasm/pad-test.mjs --bios-dir DIR --bios FILE   # [--root build-wasm/bin] [--chrome PATH]
 ```
 
+`tools/wasm/card-test.mjs` (the same arguments) checks that no save is lost when a memory card's linked file cannot be
+written or changed on disk, when the page goes away before the file was written and when the browser cannot store the
+card, and that a disc dropped on the page changes the disc of a running game.
+
 In Firefox (and Zen), quick gamepad taps can be lost unless `dom.gamepad.non_standard_events.enabled` is set to true in `about:config`: release builds hand the page some taps' press and release together, and only those (non-standard) events say which button it was. The Gamepad tab says so.
 
 In Firefox (and Zen) `transferToImageBitmap()` drops a WebGPU canvas's configuration, so the GS configures its canvas again after every frame it posts (`webgpu_host.js`, `tst_post_frame`); without that the WebGPU display stopped after its first frame.

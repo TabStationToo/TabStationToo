@@ -4010,6 +4010,7 @@
 	const CARD_META_KEY = 'slots';
 	const CARD_WRITE_DOT_MS = 600;
 	const CARD_ACK_POLL_MS = 30;
+	const CARD_DISK_WAIT_MS = 5000;
 	// Earlier versions kept slot 1's card in Emscripten's IDBFS: database '/memcards', store 'FILE_DATA', keyed
 	// by path. It becomes "Memory card 1" once, then that database is deleted.
 	const OLD_CARD_IDB = { name: '/memcards', store: 'FILE_DATA', key: '/memcards/Mcd001.ps2' };
@@ -4050,6 +4051,7 @@
 		inOtherSlot: (n) => `That card is in Card ${n}.`,
 		unplugFirst: (n) => `Unplug it from Card ${n} first.`,
 		writeFailed: (file, name) => `Couldn’t write ${file}. ${name} goes on in this browser.`,
+		diskChanged: (file, kept) => `${file} changed on disk. The saves it didn’t have are kept as ${kept}.`,
 		otherTab: 'TabStationToo is open in another tab.',
 		noCard: 'No memory card in. Games won’t be able to save. ',
 		insert: 'Insert a card',
@@ -4071,6 +4073,7 @@
 		ready: null, loaded: false, list: new Map(), slots: [null, null], last: [null, null],
 		boot: [null, null], fsReady: false, pending: [null, null], reqSeq: 0, statusPtr: 0,
 		writeDot: [0, 0], dotTimer: [0, 0], busyOp: [false, false], persistAsked: false,
+		keptRetryAt: 0, keptBusy: false,
 	};
 
 	const cardFile = (id) => `${id}.ps2`;
@@ -4152,7 +4155,13 @@
 				db.createObjectStore('bytes');
 				db.createObjectStore('meta');
 			};
-			req.onsuccess = () => resolve(req.result);
+			req.onsuccess = () => {
+				// The browser can close it by itself (a disk error, site data cleared): the next use opens it again.
+				req.result.onclose = () => {
+					cardDb = null;
+				};
+				resolve(req.result);
+			};
 			req.onerror = () => reject(req.error);
 			req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
 		});
@@ -4176,14 +4185,16 @@
 				return;
 			}
 			tx.oncomplete = () => resolve(result instanceof IDBRequest ? result.result : result);
-			tx.onerror = () => reject(tx.error);
+			tx.onerror = (e) => reject(tx.error || e.target.error); // tx.error is only set once it aborts
 			tx.onabort = () => reject(tx.error || new Error('The IndexedDB transaction was aborted'));
 		});
 	}
 
+	// A linked card's diskBehind: the browser's copy has saves its file does not have yet. diskAt: the file's
+	// lastModified when the page last read or wrote it, which tells whether something else changed it since.
 	function cardRecordForDb(c) {
 		return { id: c.id, name: c.name, created: c.created, used: c.used || 0, handle: c.handle || null,
-			file: c.file || null, unlinked: !!c.unlinked };
+			file: c.file || null, unlinked: !!c.unlinked, diskBehind: !!c.diskBehind, diskAt: c.diskAt || 0 };
 	}
 
 	function saveCardMeta() {
@@ -4195,7 +4206,7 @@
 	}
 
 	function saveCardRecord(c) {
-		if (!memcards.owner || !memcards.persistent)
+		if (!memcards.owner || !memcards.persistent || cards.list.get(c.id) !== c) // removed from the list meanwhile
 			return Promise.resolve();
 		return cardTx('cards', 'readwrite', (tx) => tx.objectStore('cards').put(cardRecordForDb(c)))
 			.catch((err) => pageLog(`Could not save the card ${c.name}: ${errorText(err)}`, 'warn'));
@@ -4216,10 +4227,11 @@
 	}
 
 	async function readCardBytes(id) {
-		if (!memcards.persistent) {
-			const c = cards.list.get(id);
-			return c && c.visitBytes ? c.visitBytes : null;
-		}
+		const c = cards.list.get(id);
+		if (c && c.visitBytes)
+			return c.visitBytes; // no IndexedDB, or it could not take this copy yet (storeBrowserCopy)
+		if (!memcards.persistent)
+			return null;
 		const bytes = await cardTx('bytes', 'readonly', (tx) => tx.objectStore('bytes').get(id));
 		if (!bytes)
 			return null;
@@ -4397,12 +4409,7 @@
 					if (typeof c.handle.queryPermission !== 'function' ||
 						(await c.handle.queryPermission({ mode: 'readwrite' })) !== 'granted')
 						return null;
-					const bytes = await readLinkedFile(c);
-					if (bytes) {
-						storeBrowserCopy(c, bytes);
-						return bytes;
-					}
-					return null;
+					return await loadLinkedCard(c);
 				}
 			}
 			return await readCardBytes(c.id);
@@ -4412,20 +4419,65 @@
 		}
 	}
 
-	// A linked card's file: its bytes, or null (logged) when it is not a card or cannot be read.
-	async function readLinkedFile(c) {
+	// A linked card's bytes: the file's (the disk wins, UI-SPEC.md §14), except that saves the file never got (a
+	// write that failed, a page that went away first) are not lost to it: when nothing else changed the file since,
+	// the browser's copy goes on and is written to the file; when something did, that copy becomes a card of its own.
+	// Null (logged) when the file is not a card.
+	async function loadLinkedCard(c) {
+		if (c.diskBusy) // the last save is still on its way to the file; past the wait, the file counts as behind
+			await Promise.race([c.diskDone, new Promise((resolve) => setTimeout(resolve, CARD_DISK_WAIT_MS))]);
 		const file = await c.handle.getFile();
 		if (file.size !== CARD_BYTES) {
 			pageLog(`${file.name} is ${formatSize(file.size)}, not an 8 MB memory card.`, 'warn');
 			return null;
 		}
-		return new Uint8Array(await file.arrayBuffer());
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		if (c.diskBehind || c.unlinked) {
+			const kept = await readCardBytes(c.id);
+			if (kept && !sameBytes(kept, bytes)) {
+				if (file.lastModified === c.diskAt) {
+					pageLog(`${c.file} does not have the last saves of ${c.name}: writing them now.`);
+					c.unlinked = false;
+					writeLinked(c, kept);
+					return kept;
+				}
+				const other = { id: newCardId(), name: freeCardName(c.name), created: Date.now(), used: c.used || 0, handle: null, file: null };
+				await addCardToLibrary(other, kept); // throws when there is no room: then nothing is replaced
+				pageLog(`${c.file} changed on disk; the saves it did not have are kept as “${other.name}”.`, 'warn');
+				subtitle(CARD_COPY.diskChanged(c.file, other.name), HINT_MS);
+			}
+		}
+		c.unlinked = false;
+		c.diskBehind = false;
+		c.diskAt = file.lastModified;
+		c.visitBytes = null;
+		storeBrowserCopy(c, bytes);
+		return bytes;
 	}
 
+	function sameBytes(a, b) {
+		if (a.length !== b.length)
+			return false;
+		for (let i = 0; i < a.length; i++) {
+			if (a[i] !== b[i])
+				return false;
+		}
+		return true;
+	}
+
+	// The browser's copy of a card, with its record (diskBehind goes with the bytes it is about). A copy that cannot
+	// be stored is kept in memory while the card is out of its slot, and tried again (retryKeptCards).
 	function storeBrowserCopy(c, bytes) {
 		if (!memcards.owner || !memcards.persistent)
 			return Promise.resolve(true);
-		return cardTx('bytes', 'readwrite', (tx) => tx.objectStore('bytes').put(bytes, c.id)).then(() => true, (err) => {
+		return cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
+			tx.objectStore('bytes').put(bytes, c.id);
+			tx.objectStore('cards').put(cardRecordForDb(c));
+		}).then(() => {
+			if (c.visitBytes === bytes)
+				c.visitBytes = null;
+			return true;
+		}, (err) => {
 			pageLog(`Could not keep a copy of ${c.name} in this browser: ${errorText(err)}`, 'warn');
 			return false;
 		});
@@ -4610,24 +4662,25 @@
 		let bytes = null;
 		try {
 			if (c.handle && memcards.owner) {
-				const perm = typeof c.handle.requestPermission === 'function' ?
-					await c.handle.requestPermission({ mode: 'readwrite' }) : 'granted';
-				if (perm !== 'granted')
-					return CARD_COPY.denied(c.file || c.name);
-				bytes = await readLinkedFile(c);
-				if (!bytes)
-					return CARD_COPY.notCard;
-				if (c.unlinked) {
-					c.unlinked = false;
-					saveCardRecord(c);
+				try {
+					const perm = typeof c.handle.requestPermission === 'function' ?
+						await c.handle.requestPermission({ mode: 'readwrite' }) : 'granted';
+					if (perm !== 'granted' && !c.unlinked)
+						return CARD_COPY.denied(c.file || c.name);
+					bytes = perm === 'granted' ? await loadLinkedCard(c) : null;
+					if (!bytes && !c.unlinked)
+						return CARD_COPY.notCard;
+				} catch (err) {
+					if (!c.unlinked || isQuotaError(err))
+						throw err;
+					pageLog(`Could not read ${c.file}: ${errorText(err)}`, 'warn');
 				}
-				storeBrowserCopy(c, bytes);
-			} else {
-				bytes = await readCardBytes(id);
 			}
+			if (!bytes) // a card of this browser, or one whose file is gone: it goes on from the browser's copy
+				bytes = await readCardBytes(id);
 		} catch (err) {
 			pageLog(`Could not load the card ${c.name}: ${errorText(err)}`, 'warn');
-			return c.handle ? CARD_COPY.unreadable : CARD_COPY.saveFailed;
+			return isQuotaError(err) ? CARD_COPY.noRoom : c.handle ? CARD_COPY.unreadable : CARD_COPY.saveFailed;
 		}
 		if (!bytes)
 			return CARD_COPY.unreadable;
@@ -4640,6 +4693,11 @@
 		saveCardMeta();
 		if (cards.fsReady) {
 			writeCardFile(id, bytes);
+			if (c.visitBytes && memcards.persistent) {
+				// The browser does not have these saves yet: they are copied like a game's.
+				c.visitBytes = null;
+				onMemcardWrite(cardPath(id));
+			}
 			coreSetCard(slot, cardFile(id));
 		} else {
 			cards.boot[slot] = bytes; // the runtime's file system takes it before main()
@@ -4680,8 +4738,12 @@
 		if (bytes && c && memcards.owner && memcards.persistent) {
 			const path = cardPath(id);
 			if (memcards.dirty.has(path) || memcards.writes !== memcards.savedWrites) {
-				if (!(await storeBrowserCopy(c, bytes)))
+				c.diskBehind = !!c.handle;
+				if (!(await storeBrowserCopy(c, bytes))) {
+					c.visitBytes = bytes; // its file goes below: these are the only copy of the saves
+					cards.keptRetryAt = performance.now() + MEMCARD_RETRY_MS[0];
 					subtitle(DISC_COPY.memcardFailed);
+				}
 				writeLinked(c, bytes);
 			}
 		}
@@ -4716,17 +4778,33 @@
 		return memcards.writes !== memcards.savedWrites || memcards.dirty.size > 0;
 	}
 
+	// Unplugged cards whose last copy the browser could not store (unplugCard): tried again while the page is open.
+	const keptCard = () => [...cards.list.values()].find((c) => c.visitBytes && slotOf(c.id) < 0);
+
+	async function retryKeptCards(t) {
+		const c = keptCard();
+		if (!c || cards.keptBusy || t < cards.keptRetryAt)
+			return;
+		cards.keptBusy = true;
+		const ok = await storeBrowserCopy(c, c.visitBytes);
+		cards.keptBusy = false;
+		cards.keptRetryAt = ok ? 0 : performance.now() + MEMCARD_RETRY_MS[MEMCARD_RETRY_MS.length - 1];
+		if (ok)
+			pageLog(`Saved in this browser: ${c.name}.`);
+	}
+
 	function checkMemoryCards(now) {
 		checkPendingUnplugs();
 		if (!memcards.persistent || !memcards.owner)
 			return;
 		const t = performance.now();
+		retryKeptCards(t);
 		if (memcards.gaveUp) {
 			setMemcardGuard(memcards.syncing);
 			return;
 		}
 		const unsaved = memcardsUnsaved();
-		setMemcardGuard(unsaved || memcards.syncing);
+		setMemcardGuard(unsaved || memcards.syncing || !!keptCard());
 		if (unsaved && t >= memcards.retryAt && (now || t - memcards.changedAt >= MEMCARD_QUIET_MS))
 			persistMemoryCards();
 	}
@@ -4742,7 +4820,7 @@
 			return;
 		}
 		if (!memcardsUnsaved()) {
-			setMemcardGuard(false);
+			setMemcardGuard(!!keptCard());
 			return;
 		}
 		// Writes from now on go to the next copy (they may also reach this one).
@@ -4760,15 +4838,21 @@
 		}
 		memcards.syncing = true;
 		setMemcardGuard(true);
-		cardTx('bytes', 'readwrite', (tx) => {
-			for (const { c, bytes } of copies)
+		for (const { c } of copies)
+			c.diskBehind = !!c.handle; // until writeLinked() has written the file
+		cardTx(['cards', 'bytes'], 'readwrite', (tx) => {
+			for (const { c, bytes } of copies) {
 				tx.objectStore('bytes').put(bytes, c.id);
+				tx.objectStore('cards').put(cardRecordForDb(c));
+			}
 		}).then(() => null, (err) => err || new Error('IndexedDB failed')).then((err) => {
 			memcards.syncing = false;
 			if (err) {
 				for (const path of dirty)
 					memcards.dirty.add(path);
 				memcardCopyFailed(err, !leaving);
+				for (const { c, bytes } of copies)
+					writeLinked(c, bytes); // a linked card's file can still take what the browser cannot
 			} else {
 				memcards.savedWrites = writes;
 				memcards.failures = 0;
@@ -4824,7 +4908,7 @@
 		if (c.diskBusy)
 			return;
 		c.diskBusy = true;
-		(async () => {
+		c.diskDone = (async () => {
 			while (c.diskNext) {
 				const next = c.diskNext;
 				c.diskNext = null;
@@ -4835,6 +4919,11 @@
 					const w = await c.handle.createWritable();
 					await w.write(next);
 					await w.close();
+					c.diskAt = (await c.handle.getFile()).lastModified;
+					if (!c.diskNext) {
+						c.diskBehind = false;
+						saveCardRecord(c);
+					}
 				} catch (err) {
 					pageLog(`Could not write ${c.file}: ${errorText(err)}`, 'warn');
 					c.unlinked = true;
@@ -4950,7 +5039,7 @@
 				return CARD_COPY.denied(handle.name);
 		}
 		const c = { id: newCardId(), name: freeCardName(file.name.replace(/\.ps2$/i, '')), created: Date.now(), used: Date.now(),
-			handle, file: handle ? handle.name : null };
+			handle, file: handle ? handle.name : null, diskAt: file.lastModified };
 		try {
 			await addCardToLibrary(c, bytes);
 		} catch (err) {
