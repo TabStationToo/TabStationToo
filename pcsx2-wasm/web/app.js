@@ -2066,6 +2066,7 @@
 		blocked: 'Stop the PS2 first to change the disc.',
 		blockedAny: 'Stop the PS2 first to change the disc or BIOS.',
 		drop: 'Drop to use this disc or BIOS.',
+		dropSwap: 'Drop to change the disc.',
 		notDisc: 'That file isn’t a disc image TabStationToo can read. Use an .iso, .bin, .img, .chd or .cso of a PS2 disc.',
 		compressed: 'Block dumps (.dump) aren’t supported. Use an .iso, .chd or .cso.',
 		unreadable: 'Couldn’t read the disc file. It may have been moved, changed or deleted; choose it again.',
@@ -10453,7 +10454,7 @@
 		const bootPrimary = (label, iconName) => ({ label, icon: iconName, cap: true, action: boot });
 		if (page.drag && (state !== 'dead' && state !== 'unsupported')) {
 			m.key = 'drop-' + page.drag;
-			m.title = [page.drag === 'ok' ? (page.bios ? DISC_COPY.drop : COPY.drop) : (page.bios ? DISC_COPY.blockedAny : COPY.dropBlocked)];
+			m.title = [page.drag === 'ok' ? (swapping() ? DISC_COPY.dropSwap : page.bios ? DISC_COPY.drop : COPY.drop) : (page.bios ? DISC_COPY.blockedAny : COPY.dropBlocked)];
 			m.error = '';
 			return m;
 		}
@@ -11072,13 +11073,13 @@
 				dragFocus = document.activeElement;
 			dragDepth++;
 			if (dragAllowed())
-				setDrag(canChangeBios() ? 'ok' : 'blocked');
+				setDrag(canChangeDisc() ? 'ok' : 'blocked');
 		});
 		window.addEventListener('dragover', (e) => {
 			if (!hasFiles(e))
 				return;
 			e.preventDefault();
-			e.dataTransfer.dropEffect = dragAllowed() && canChangeBios() ? 'copy' : 'none';
+			e.dataTransfer.dropEffect = dragAllowed() && canChangeDisc() ? 'copy' : 'none';
 		});
 		window.addEventListener('dragleave', (e) => {
 			if (!hasFiles(e))
@@ -11092,7 +11093,7 @@
 				return;
 			e.preventDefault();
 			dragDepth = 0;
-			const ok = dragAllowed() && canChangeBios();
+			const ok = dragAllowed() && canChangeDisc(); // while a game runs, a disc is swapped in (swapDisc)
 			endDrag();
 			if (ok)
 				acceptDrop(e.dataTransfer);
