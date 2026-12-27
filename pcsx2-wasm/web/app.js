@@ -5589,11 +5589,13 @@
 		window.addEventListener('pagehide', () => {
 			persistMemoryCards(true);
 			pipeSave();
+			codeSave();
 		});
 		document.addEventListener('visibilitychange', () => {
 			if (document.visibilityState === 'hidden') {
 				persistMemoryCards(true);
 				pipeSave();
+				codeSave();
 			}
 		});
 	}
