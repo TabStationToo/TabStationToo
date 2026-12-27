@@ -493,7 +493,7 @@ static __fi void DoFMVSwitch()
 static __fi void VSyncStart(u64 sCycle)
 {
 #ifdef ARCH_WASM
-	CodeWrites::NoteAll(); // the JITs compare all code again once a frame, in case a write was not tracked
+	CodeWrites::CheckPages(); // the JITs' safety net, in case a write to code was not tracked
 #endif
 
 	// End-of-frame tasks.

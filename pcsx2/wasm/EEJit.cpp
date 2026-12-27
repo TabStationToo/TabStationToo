@@ -67,6 +67,8 @@
 #include <thread>
 #include <vector>
 
+#include <wasm_simd128.h>
+
 using namespace R5900;
 using namespace R5900::Interpreter::OpcodeImpl;
 using namespace vtlb_private;
@@ -95,18 +97,52 @@ namespace CodeWrites
 	namespace
 	{
 		u32 s_counter = 0;
-		std::vector<u32> s_code_pages;
 		u8 s_is_code_page[1u << 20];
+
+		// Host pages that hold compiled code, each with a copy of its contents (CheckPages()).
+		struct CodePage
+		{
+			u32 page;
+			u32 copy_gen = 0; // the page's generation when `copy` was taken, 0 before the first copy
+			std::unique_ptr<v128_t[]> copy;
+		};
+		std::vector<CodePage> s_code_pages;
+		size_t s_next_check = 0;
+		u64 s_untracked = 0;
+
+		constexpr size_t kPageBytes = 4096;
+		// Per vsync; the next ones at the next vsync. Reading more costs more than it is worth for a safety net: all of
+		// SVR 2011's 664 pages each vsync took 1.8 % of the EE thread.
+		constexpr size_t kMaxPagesPerCheck = 128;
+
+		u32 NewGeneration()
+		{
+			if (++s_counter == 0)
+				s_counter = 1;
+			return s_counter;
+		}
+
+		bool SamePage(const v128_t* a, const v128_t* b)
+		{
+			constexpr size_t kVectors = kPageBytes / sizeof(v128_t);
+			for (size_t i = 0; i < kVectors; i += 8)
+			{
+				v128_t diff = wasm_v128_xor(a[i], b[i]);
+				for (size_t j = 1; j < 8; j++)
+					diff = wasm_v128_or(diff, wasm_v128_xor(a[i + j], b[i + j]));
+				if (wasm_v128_any_true(diff))
+					return false;
+			}
+			return true;
+		}
 	} // namespace
+
+	int g_guard = 1;
 
 	u32 Current(u32 page)
 	{
 		if (!g_gen[page])
-		{
-			if (++s_counter == 0)
-				s_counter = 1;
-			g_gen[page] = s_counter;
-		}
+			g_gen[page] = NewGeneration();
 		return g_gen[page];
 	}
 
@@ -115,14 +151,48 @@ namespace CodeWrites
 		if (!s_is_code_page[page])
 		{
 			s_is_code_page[page] = 1;
-			s_code_pages.push_back(page);
+			s_code_pages.push_back(CodePage{page});
 		}
 	}
 
-	void NoteAll()
+	void CheckPages()
 	{
-		for (u32 page : s_code_pages)
-			g_gen[page] = 0;
+		if (g_guard == 0)
+		{
+			for (const CodePage& p : s_code_pages)
+				g_gen[p.page] = 0;
+			return;
+		}
+
+		for (size_t n = std::min(s_code_pages.size(), kMaxPagesPerCheck); n > 0; n--)
+		{
+			if (s_next_check >= s_code_pages.size())
+				s_next_check = 0;
+			CodePage& p = s_code_pages[s_next_check++];
+			const v128_t* host = reinterpret_cast<const v128_t*>(static_cast<uptr>(p.page) << 12);
+			if (p.copy_gen != 0 && g_gen[p.page] == p.copy_gen)
+			{
+				// No tracked write since the copy: the contents must be the same.
+				if (SamePage(host, p.copy.get())) [[likely]]
+					continue;
+				if (s_untracked++ < 5)
+					Console.Warning("JIT: untracked write to code in host page 0x%05x000", p.page);
+			}
+
+			// Copy the page as it is now, and give it a new generation: its blocks compare their code with it once
+			// more, so a write that was missed before this copy is still seen.
+			if (!p.copy)
+				p.copy = std::make_unique_for_overwrite<v128_t[]>(kPageBytes / sizeof(v128_t));
+			std::memcpy(p.copy.get(), host, kPageBytes);
+			p.copy_gen = NewGeneration();
+			g_gen[p.page] = p.copy_gen;
+		}
+	}
+
+	void PrintStats()
+	{
+		Console.WriteLn("JIT: %zu pages hold code; %llu untracked writes found", s_code_pages.size(),
+			static_cast<unsigned long long>(s_untracked));
 	}
 
 	u32* Counter() { return &s_counter; }
@@ -212,7 +282,11 @@ namespace
 	void CompareCode(u32* desc)
 	{
 		const u32* host = reinterpret_cast<const u32*>(static_cast<uptr>(desc[0]));
-		desc[2] = std::memcmp(host, &desc[3], desc[1] * 4) != 0;
+		// Not memcmp(): a block is mostly 4 or 5 words, and libc's compares bytes.
+		u32 diff = 0;
+		for (u32 i = 0; i < desc[1]; i++)
+			diff |= host[i] ^ desc[3 + i];
+		desc[2] = diff;
 	}
 
 	template <typename F>
@@ -5014,6 +5088,7 @@ void JitHeat::Spend(u64 ns)
 
 void EEJit::PrintStats()
 {
+	CodeWrites::PrintStats();
 	Console.WriteLn("EE JIT: %s, %llu blocks in %llu modules (%llu KB of wasm, %.1f ms to build and compile, at most %.1f ms for one), "
 					"%llu invalidations, %llu flushes, %llu interpreted steps; %llu of %llu instructions native",
 		g_mode ? "on" : "off", static_cast<unsigned long long>(s_blocks_compiled),
