@@ -377,17 +377,21 @@ namespace usb_pad
 		}
 	}
 
+#ifdef ARCH_WASM
 	static RawFFBHandler s_raw_ffb_handler = nullptr;
 
 	void SetRawFFBHandler(RawFFBHandler handler)
 	{
 		s_raw_ffb_handler = handler;
 	}
+#endif
 
 	int PadState::TokenOut(const u8* data, int len)
 	{
+#ifdef ARCH_WASM
 		if (s_raw_ffb_handler && HasFF())
 			s_raw_ffb_handler(port, data, len);
+#endif
 
 		const ff_data* ffdata = reinterpret_cast<const ff_data*>(data);
 		bool hires = (type == WT_DRIVING_FORCE_PRO || type == WT_DRIVING_FORCE_PRO_1102);
@@ -708,8 +712,11 @@ namespace usb_pad
 			/* hid specific requests */
 			case SET_REPORT:
 				// no idea, Rock Band 2 keeps spamming this
+#ifdef ARCH_WASM
+				// Force feedback commands can come this way too, instead of through the output endpoint.
 				if (length >= 7 && s->HasFF())
 					s->TokenOut(data, length);
+#endif
 				if (length > 0)
 				{
 					/* 0x01: Num Lock LED
