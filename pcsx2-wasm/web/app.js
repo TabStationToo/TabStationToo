@@ -3256,7 +3256,7 @@
 				document.body.append(a);
 				a.click();
 				a.remove();
-				setTimeout(() => URL.revokeObjectURL(url), 1000);
+				setTimeout(() => URL.revokeObjectURL(url), 60000);
 				pageLog(`State saved (${bytes.length.toLocaleString('en-US')} bytes) and downloaded as ${a.download}.`);
 				announce('State saved');
 			} else if (ok) {
@@ -8993,7 +8993,12 @@
 					const store = req.result.createObjectStore(STATES_STORE, { keyPath: 'id' });
 					store.createIndex('key', 'key');
 				};
-				req.onsuccess = () => resolve(req.result);
+				req.onsuccess = () => {
+					req.result.onclose = () => { // closed by the browser: the next use opens it again
+						savestates.db = null;
+					};
+					resolve(req.result);
+				};
 				req.onerror = () => reject(req.error);
 			});
 			savestates.db.catch(() => {
@@ -9008,9 +9013,9 @@
 		return new Promise((resolve, reject) => {
 			const tx = db.transaction(STATES_STORE, mode);
 			let result;
-			Promise.resolve(fn(tx.objectStore(STATES_STORE))).then((r) => (result = r));
+			Promise.resolve(fn(tx.objectStore(STATES_STORE))).then((r) => (result = r), reject);
 			tx.oncomplete = () => resolve(result);
-			tx.onerror = () => reject(tx.error);
+			tx.onerror = (e) => reject(tx.error || e.target.error); // tx.error is only set once it aborts
 			tx.onabort = () => reject(tx.error || new Error('aborted'));
 		});
 	}
@@ -9170,16 +9175,21 @@
 		const thumb = grabStateThumb();
 		const path = `${STATE_DIR}/player.p2s`;
 		const FS = window.Module.FS;
-		if (!FS.analyzePath(STATE_DIR).exists)
-			FS.mkdir(STATE_DIR);
-		const ok = await runStateOp(true, path);
+		let bytes = null;
+		try {
+			if (!FS.analyzePath(STATE_DIR).exists)
+				FS.mkdir(STATE_DIR);
+			if (await runStateOp(true, path))
+				bytes = FS.readFile(path);
+		} catch (err) {
+			pageLog(`Saving the state failed: ${errorText(err)}`, 'warn'); // no memory for the copy, say
+		}
+		unlinkStateFile(path);
 		let problem = '';
-		if (!ok) {
+		if (!bytes) {
 			pageLog('Saving the state failed (see the log above).', 'warn');
 			problem = STATE_COPY.saveFailed;
 		} else {
-			const bytes = FS.readFile(path);
-			unlinkStateFile(path);
 			const rec = { id: newStateId(), key, title: key === STATE_BIOS_KEY ? '' : (disc.runTitle || ''), at: Date.now(),
 				size: bytes.length, thumb: await thumb, bytes: new Blob([bytes], { type: 'application/octet-stream' }) };
 			try {
@@ -9190,7 +9200,7 @@
 				subtitle(STATE_COPY.saved);
 			} catch (err) {
 				pageLog(`Could not keep the state: ${errorText(err)}`, 'warn');
-				problem = err && err.name === 'QuotaExceededError' ? STATE_COPY.noRoom : STATE_COPY.saveFailed;
+				problem = isQuotaError(err) ? STATE_COPY.noRoom : STATE_COPY.saveFailed;
 			}
 		}
 		savestates.thumbWait = null;
@@ -9209,9 +9219,13 @@
 		savestates.busy = id;
 		stateError('');
 		renderStates();
-		const path = writeStateFile('player-load.p2s', bytes);
-		const ok = await runStateOp(false, path);
-		unlinkStateFile(path);
+		let ok = false;
+		try {
+			ok = await runStateOp(false, writeStateFile('player-load.p2s', bytes));
+		} catch (err) {
+			pageLog(`Loading the state failed: ${errorText(err)}`, 'warn');
+		}
+		unlinkStateFile(`${STATE_DIR}/player-load.p2s`);
 		savestates.busy = null;
 		renderStates();
 		stateRender();
@@ -9315,7 +9329,7 @@
 		document.body.append(a);
 		a.click();
 		a.remove();
-		setTimeout(() => URL.revokeObjectURL(url), 1000);
+		setTimeout(() => URL.revokeObjectURL(url), 60000); // the browser may still ask where to save it
 		pageLog(`State saved to disk as ${name}.`);
 	}
 
