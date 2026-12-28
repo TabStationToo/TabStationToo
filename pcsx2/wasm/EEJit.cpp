@@ -618,6 +618,9 @@ namespace
 	// iteration takes the same path and leaves the same registers, and n of them only add cycles and apply that affine
 	// map n times to each word: one write per word (by powers, SpinPower()). With -eejit-trace the n iterations run on
 	// the interpreter instead and must end on the same words.
+	//
+	// Waits for a DMA channel with a timeout (SpinDmaWait()): Sony's library polls D_CHCR's STR bit and counts a register
+	// down. Only a DMA event or a store changes D_CHCR, so n iterations take n from the counter and add their cycles.
 
 	struct SpinWord
 	{
@@ -703,6 +706,8 @@ namespace
 		std::vector<SpinOutside> outside;
 		bool stores = false; // a store loop (SpinStoreLoop())
 		std::vector<SpinUpdate32> updates;
+		u32 dma_lw = 0; // a wait for a DMA channel (SpinDmaWait()): the index of its LW in words
+		u32 dma_factor = 0; // the Config factor of delta and next_bc then, 0 before they are made
 		// For each value of cpuBlockCycles (below 8) at the loop's start: the cycles one iteration adds, and
 		// cpuBlockCycles after it.
 		u32 delta[8];
@@ -1337,6 +1342,107 @@ namespace
 		site.iters += n;
 	}
 
+	// The loop of a wait for a DMA channel: L: BGEZ counter, X; NOP; (the timeout); X: LW v, D_CHCR; ANDI v, v, 0x100;
+	// BNE v, zero, L; ADDIU counter, counter, -1. The index of the LW, or 0.
+	u32 SpinDmaLoop(const std::vector<SpinWord>& w)
+	{
+		const size_t n = w.size();
+		if (n < 6 || w[0].kind != Kind::BGEZ || w[1].code != 0)
+			return 0;
+		const size_t lw = 1 + (w[0].code & 0xffff);
+		if (lw < 2 || lw + 4 != n || w[lw].kind != Kind::LW || w[lw + 1].kind != Kind::ANDI ||
+			w[lw + 2].kind != Kind::BNE || w[lw + 3].kind != Kind::ADDIU)
+			return 0;
+		const u32 counter = (w[0].code >> 21) & 31, base = (w[lw].code >> 21) & 31, v = (w[lw].code >> 16) & 31;
+		if (!counter || !v || counter == base || counter == v || base == v)
+			return 0;
+		if ((w[lw + 1].code & 0x03ffffff) != ((v << 21) | (v << 16) | 0x100) ||
+			(w[lw + 2].code & 0x03ff0000) != (v << 21) ||
+			(w[lw + 3].code & 0x03ffffff) != ((counter << 21) | (counter << 16) | 0xffff))
+			return 0;
+		return static_cast<u32>(lw);
+	}
+
+	// At the start of an iteration of such a loop: skips the iterations before the next event.
+	void SpinDmaWait(SpinSite& site)
+	{
+		const u32 counter = (site.words[0].code >> 21) & 31;
+		const u32 lw = site.words[site.dma_lw].code;
+		const u32 addr = cpuRegs.GPR.r[(lw >> 21) & 31].UL[0] + static_cast<s16>(lw & 0xffff);
+		// A channel's D_CHCR, at its own address: reading it does nothing else (hwRead32()).
+		if (addr < 0x10008000 || addr >= 0x1000e000 || (addr & 0xff))
+			return;
+		const VTLBVirtual vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
+		if (!vmv.isHandler(addr) || vmv.assumeHandlerGetPAddr(addr) != addr)
+			return;
+		if (!(psHu32(addr) & 0x100) || cpuRegs.GPR.r[(lw >> 16) & 31].UD[0] != 0x100)
+			return;
+		const s64 left = cpuRegs.GPR.r[counter].SD[0];
+		if (left <= 0 || left > 0x7fffffff)
+			return;
+		const u32 factor = 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
+		if (site.dma_factor != factor || site.cycle_rate != EmuConfig.Speedhacks.EECycleRate)
+		{
+			site.dma_factor = factor;
+			site.cycle_rate = EmuConfig.Speedhacks.EECycleRate;
+			const auto cycles = [&](u32 from, u32 to) {
+				u32 c = 0;
+				for (u32 i = from; i < to; i++)
+					c += site.words[i].cycles * factor;
+				return c;
+			};
+			// Never _doBranch_afterDelaySlot()'s wait loop: the two branches go to two addresses.
+			site.tests = {{cycles(0, 2), true, false}, {cycles(site.dma_lw, site.dma_lw + 4), true, false}};
+			for (u32 b = 0; b < 8; b++)
+			{
+				u64 c = 0;
+				u32 b2 = b;
+				SpinIterate(site, c, b2);
+				site.delta[b] = static_cast<u32>(c);
+				site.next_bc[b] = static_cast<u8>(b2);
+			}
+		}
+		u32* const bcp = intJitBlockCycles();
+		u64 cycle = cpuRegs.cycle;
+		u32 bc = *bcp;
+		if (bc >= 8)
+			return;
+		s64 n = 0;
+		while (n < left && !SpinDue(cycle + site.delta[bc]))
+		{
+			cycle += site.delta[bc];
+			bc = site.next_bc[bc];
+			n++;
+		}
+		if (!n)
+			return;
+		s_spin_skips++;
+		s_spin_iters += n;
+		s_spin_cycles += cycle - cpuRegs.cycle;
+		site.skips++;
+		site.iters += n;
+		if (EEJit::g_trace)
+		{
+			// The iterations on the interpreter (each test traced) must end there.
+			for (s64 k = 0; k < n;)
+			{
+				intJitExecOne();
+				if (cpuRegs.pc == site.target && cpuRegs.branch == 0)
+					k++;
+			}
+			if (cpuRegs.cycle != cycle || *bcp != bc || cpuRegs.GPR.r[counter].SD[0] != left - n)
+			{
+				Console.Error("EE JIT: DMA wait at %08x: %lld iterations do not end where the skip does, idle loops off.",
+					site.target, static_cast<long long>(n));
+				s_spin_off = true;
+			}
+			return;
+		}
+		cpuRegs.GPR.r[counter].SD[0] = left - n;
+		cpuRegs.cycle = cycle;
+		*bcp = bc;
+	}
+
 	// Called by generated code after the end of a taken branch that is a site (index `index`).
 	void SpinTry(u32 index)
 	{
@@ -1359,6 +1465,12 @@ namespace
 			words = SpinWordPtr(L + static_cast<u32>(first) * 4);
 			if (!words || !SpinEqual(words, site.codes.data() + first, (nwords - first) * 4))
 				return;
+		}
+
+		if (site.dma_lw)
+		{
+			SpinDmaWait(site);
+			return;
 		}
 
 		// The remembered iteration: same registers, same loaded values, the same code where it left the loop's words.
@@ -4373,6 +4485,7 @@ namespace
 			for (const SpinWord& w : words)
 				site->codes.push_back(w.code);
 			site->words = std::move(words);
+			site->dma_lw = SpinDmaLoop(site->words);
 			const u32 index = static_cast<u32>(s_spin_sites.size());
 			s_spin_sites.push_back(std::move(site));
 			s_spin_index[pc] = index;
