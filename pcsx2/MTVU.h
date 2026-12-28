@@ -30,6 +30,13 @@ class VU_Thread final {
 	alignas(__cachelinesize)
 #endif
 	int  m_write_pos; // temporary write pos (local to the EE thread)
+#ifdef ARCH_WASM
+	// The EE thread hands its packets over in batches (see Publish()).
+	int  m_published_pos; // what m_ato_write_pos holds
+	int  m_seen_read_pos; // m_ato_read_pos when this thread last had to look
+	u64  m_batch_cycle; // the EE's cycle at the first packet since the last Publish()
+	bool m_batch; // there are packets that the VU thread or MTGS does not know of yet
+#endif
 	Threading::WorkSema semaEvent;
 	std::atomic_bool m_shutdown_flag{false};
 
@@ -84,6 +91,15 @@ public:
 
 	// Waits till MTVU is done processing
 	void WaitVU();
+
+#ifdef ARCH_WASM
+	// EE thread: shows the packets written so far to the VU thread, and the MTVUGSPackets to MTGS, and kicks the VU
+	// thread. Each packet used to be shown at once: a game that sends thousands of small ones a frame then waited for
+	// the other threads' cache lines several times per packet. Whatever waits for either thread calls this first.
+	void Publish();
+	// Notes that MTGS has packets of this batch.
+	void StartBatch();
+#endif
 
 	void Get_MTVUChanges();
 

@@ -22,6 +22,26 @@ _vifT void vifTransferLoop(u32* &data) {
 	//VIF_LOG("Starting VIF%d loop, pSize = %x, stalled = %x", idx, pSize, vifX.vifstalled.enabled );
 	while (pSize > 0 && !vifX.vifstalled.enabled) {
 
+#ifdef ARCH_WASM
+		// A run of NOPs at once: games pad with them (more than half of WWE SmackDown vs. Raw 2011's codes). The handler
+		// below still gets a NOP that has a queued program to start or an interrupt, and one that MSKPATH3 follows.
+		if (idx && !vifX.cmd && !vifX.pass && !vifX.irq && !vifX.queued_program && !(data[0] >> 24))
+		{
+			u32 nops = 1;
+			while (nops < pSize && !(data[nops] >> 24))
+				nops++;
+			if (nops < pSize && ((data[nops] >> 24) & 0x7f) == 0x6 && (data[nops] & 0x1))
+				nops--;
+			if (nops)
+			{
+				vifXRegs.code = data[nops - 1];
+				data += nops;
+				pSize -= nops;
+				continue;
+			}
+		}
+#endif
+
 		if(!vifX.cmd) { // Get new VifCode
 
 			if(!vifXRegs.err.MII)

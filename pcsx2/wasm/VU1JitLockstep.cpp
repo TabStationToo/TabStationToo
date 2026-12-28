@@ -61,6 +61,9 @@ namespace VU1Jit
 				return;
 			}
 		}
+		// The EE thread leaves the E bit's flag set when it has nothing to do for it (VU_Thread::Get_MTVUChanges()).
+		if (flag == VU_Thread::InterruptFlagVUEBit && (vu1Thread.mtvuInterrupts.load(std::memory_order_relaxed) & flag))
+			return;
 		vu1Thread.mtvuInterrupts.fetch_or(flag, std::memory_order_release);
 	}
 

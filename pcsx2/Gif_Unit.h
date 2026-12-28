@@ -194,8 +194,15 @@ static __fi void incTag(u32& offset, u32& size, u32 incAmount)
 
 struct Gif_Path_MTVU
 {
+#ifdef ARCH_WASM
+	// The EE thread's fields, away from the VU thread's before and after them.
+	u8 pad0[__cachelinesize];
+#endif
 	u32 fakePackets; // Fake packets pending to be sent to MTGS
 	GS_Packet fakePacket;
+#ifdef ARCH_WASM
+	u8 pad1[__cachelinesize];
+#endif
 	// Set a size based on MTGS but keep a factor 2 to avoid too waste to much
 	// memory overhead. Note the struct is instantied 3 times (for each gif
 	// path)
@@ -532,6 +539,11 @@ struct Gif_Unit
 	GS_FINISH gsFINISH; // Finish Signal
 	tGIF_STAT& stat;
 	GIF_TRANSFER_TYPE lastTranType; // Last Transfer Type
+#ifdef ARCH_WASM
+	// Path 1's state is IDLE or WAIT, as Execute() saw since the last VU_Thread::Publish(): the state itself is in a
+	// cache line that the VU thread writes to.
+	bool path1Idle = false;
+#endif
 
 	Gif_Unit()
 		: gsSIGNAL()
@@ -631,6 +643,23 @@ struct Gif_Unit
 			}
 			if (tranType == GIF_TRANS_MTVU)
 			{ // This is on the EE thread
+#ifdef ARCH_WASM
+				// What the general case below comes to when no other path has anything to send, without reading path 1's
+				// fields, which the VU thread is writing to.
+				if (path1Idle && !stat.APATH && !path1.mtvu.fakePackets && CanDoGif() && gifPath[GIF_PATH_2].isDone() &&
+					(gifPath[GIF_PATH_3].isDone() || Path3Masked()))
+				{
+					gifPath[GIF_PATH_3].dmaRewind = 0;
+					stat.P1Q = 0;
+					Gif_AddGSPacketMTVU(path1.mtvu.fakePacket, GIF_PATH_1);
+					if (vif1Regs.stat.VGW && !(cpuRegs.interrupt & (1 << DMAC_VIF1)))
+						CPU_INT(DMAC_VIF1, 1);
+					stat.OPH = 0;
+					if (!checkPaths(true, true, true, true))
+						Gif_FinishIRQ();
+					return 0;
+				}
+#endif
 				path1.mtvu.fakePackets++;
 				if (CanDoGif())
 					Execute(false, true);
@@ -701,7 +730,11 @@ struct Gif_Unit
 	__fi int checkPaths(bool p1, bool p2, bool p3, bool checkQ = false)
 	{
 		int ret = 0;
+#ifdef ARCH_WASM
+		ret |= (p1 && (THREAD_VU1 ? gifPath[GIF_PATH_1].mtvu.fakePackets != 0 : !gifPath[GIF_PATH_1].isDone())) << 0;
+#else
 		ret |= (p1 && !gifPath[GIF_PATH_1].isDone()) << 0;
+#endif
 		ret |= (p2 && !gifPath[GIF_PATH_2].isDone()) << 1;
 		ret |= (p3 && !gifPath[GIF_PATH_3].isDone()) << 2;
 		return ret | (checkQ ? checkQueued(p1, p2, p3) : 0);
@@ -788,6 +821,9 @@ struct Gif_Unit
 				if (gifPath[curPath].state == GIF_PATH_WAIT || gifPath[curPath].state == GIF_PATH_IDLE)
 				{
 					AddCompletedGSPacket(gsPack, (GIF_PATH)(stat.APATH - 1));
+#ifdef ARCH_WASM
+					path1Idle = THREAD_VU1 && curPath == GIF_PATH_1;
+#endif
 				}
 			}
 			if (!gsSIGNAL.queued && !gifPath[0].isDone())

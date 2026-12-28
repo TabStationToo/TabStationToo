@@ -63,6 +63,10 @@ namespace MTGS
 	void Freeze(FreezeAction mode, FreezeData& data);
 
 	int GetCurrentVsyncQueueSize();
+#ifdef ARCH_WASM
+	/// VU_Thread::Publish() only: shows the MTVUGSPackets written since the last time to the GS thread.
+	void Publish();
+#endif
 	void PostVsyncStart(bool registers_written);
 	void InitAndReadFIFO(u8* mem, u32 qwc);
 

@@ -41,6 +41,13 @@ static int s_xgkick_spins = XGKICK_SPIN_MAX;
 	} while (0)
 #endif
 
+// The EE thread's write position. In the web build it may be ahead of the one the GS thread sees (MTGS::Publish()).
+#ifdef ARCH_WASM
+#define LOCAL_WRITE_POS s_LocalWritePos
+#else
+#define LOCAL_WRITE_POS s_WritePos.load(std::memory_order_relaxed)
+#endif
+
 namespace MTGS
 {
 	struct BufferedData
@@ -71,6 +78,9 @@ namespace MTGS
 	static u8* GetDataPacketPtr();
 
 	static void SetEvent();
+#ifdef ARCH_WASM
+	static void SetWritePos(unsigned int pos, bool batch);
+#endif
 
 	alignas(__cachelinesize) BufferedData RingBuffer;
 
@@ -78,6 +88,12 @@ namespace MTGS
 	// Threading info: m_ReadPos is updated by the MTGS thread. m_WritePos is updated by the EE thread
 	alignas(__cachelinesize) static std::atomic<unsigned int> s_ReadPos; // cur pos gs is reading from
 	alignas(__cachelinesize) static std::atomic<unsigned int> s_WritePos; // cur pos ee thread is writing to
+#ifdef ARCH_WASM
+	// The EE thread's own position, ahead of s_WritePos while there are MTVUGSPackets that VU_Thread::Publish() has yet
+	// to show to MTGS, and s_ReadPos when it last had to look.
+	alignas(__cachelinesize) static unsigned int s_LocalWritePos;
+	static unsigned int s_SeenReadPos;
+#endif
 
 	// These vars maintain instance data for sending Data Packets.
 	// Only one data packet can be constructed and uploaded at a time.
@@ -219,6 +235,9 @@ void MTGS::ResetGS(bool hardware_reset)
 	if (hardware_reset)
 	{
 		s_ReadPos = s_WritePos.load();
+#ifdef ARCH_WASM
+		s_LocalWritePos = s_SeenReadPos = s_WritePos.load();
+#endif
 		s_QueuedFrameCount = 0;
 		s_VsyncSignalListener = 0;
 	}
@@ -653,6 +672,10 @@ void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 	// Both m_ReadPos and m_WritePos can be relaxed as we only want to test if the queue is empty but
 	// we don't want to access the content of the queue
 
+#ifdef ARCH_WASM
+	if (!isMTVU)
+		vu1Thread.Publish(); // or the GS thread waits for a program that the VU thread does not know of
+#endif
 	SetEvent();
 	if (weakWait && isMTVU)
 	{
@@ -692,6 +715,23 @@ void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
 
 // Sets the gsEvent flag and releases a timeslice.
 // For use in loops that wait on the GS thread to do certain things.
+#ifdef ARCH_WASM
+// EE thread: moves the write position past a packet. A MTVUGSPacket waits for the next Publish(); any other packet is
+// shown at once, with the batch before it.
+void MTGS::SetWritePos(unsigned int pos, bool batch)
+{
+	s_LocalWritePos = pos;
+	vu1Thread.StartBatch();
+	if (!batch)
+		vu1Thread.Publish();
+}
+
+void MTGS::Publish()
+{
+	s_WritePos.store(s_LocalWritePos, std::memory_order_release);
+}
+#endif
+
 void MTGS::SetEvent()
 {
 	s_sem_event.NotifyOfWork();
@@ -716,7 +756,11 @@ void MTGS::SendDataPacket()
 	PacketTagType& tag = (PacketTagType&)RingBuffer[s_packet_startpos];
 	tag.data[0] = actualSize;
 
+#ifdef ARCH_WASM
+	SetWritePos(s_packet_writepos, false);
+#else
 	s_WritePos.store(s_packet_writepos, std::memory_order_release);
+#endif
 
 	if (IsDevBuild && EmuConfig.GS.SynchronousMTGS) [[unlikely]]
 	{
@@ -739,7 +783,7 @@ void MTGS::GenericStall(uint size)
 	// Note on volatiles: m_WritePos is not modified by the GS thread, so there's no need
 	// to use volatile reads here.  We do cache it though, since we know it never changes,
 	// except for calls to RingbufferRestert() -- handled below.
-	const uint writepos = s_WritePos.load(std::memory_order_relaxed);
+	const uint writepos = LOCAL_WRITE_POS;
 
 	// Sanity checks! (within the confines of our ringbuffer please!)
 	pxAssert(size < RingBufferSize);
@@ -749,6 +793,16 @@ void MTGS::GenericStall(uint size)
 	// if the writepos is past the readpos then we're safe.
 	// But if not then we need to make sure the readpos is outside the scope of
 	// the block about to be written (writepos + size)
+
+#ifdef ARCH_WASM
+	// The GS thread only frees more room, so an old read position will do while it leaves enough.
+	if (((s_SeenReadPos - writepos - 1) & RingBufferMask) > size)
+		return;
+	s_SeenReadPos = s_ReadPos.load(std::memory_order_acquire);
+	if (((s_SeenReadPos - writepos - 1) & RingBufferMask) > size)
+		return;
+	vu1Thread.Publish();
+#endif
 
 	uint readpos = s_ReadPos.load(std::memory_order_acquire);
 	uint freeroom;
@@ -831,7 +885,7 @@ void MTGS::PrepDataPacket(Command cmd, u32 size)
 
 	// Command qword: Low word is the command, and the high word is the packet
 	// length in SIMDs (128 bits).
-	const unsigned int local_WritePos = s_WritePos.load(std::memory_order_relaxed);
+	const unsigned int local_WritePos = LOCAL_WRITE_POS;
 
 	PacketTagType& tag = (PacketTagType&)RingBuffer[local_WritePos];
 	tag.command = static_cast<u32>(cmd);
@@ -854,9 +908,13 @@ void MTGS::PrepDataPacket(GIF_PATH pathidx, u32 size)
 
 __fi void MTGS::_FinishSimplePacket()
 {
-	uint future_writepos = (s_WritePos.load(std::memory_order_relaxed) + 1) & RingBufferMask;
+	uint future_writepos = (LOCAL_WRITE_POS + 1) & RingBufferMask;
 	pxAssert(future_writepos != s_ReadPos.load(std::memory_order_acquire));
+#ifdef ARCH_WASM
+	SetWritePos(future_writepos, ((PacketTagType&)RingBuffer[s_LocalWritePos]).command == static_cast<u32>(Command::MTVUGSPacket));
+#else
 	s_WritePos.store(future_writepos, std::memory_order_release);
+#endif
 
 	if (IsDevBuild && EmuConfig.GS.SynchronousMTGS) [[unlikely]]
 		WaitGS();
@@ -869,7 +927,7 @@ void MTGS::SendSimplePacket(Command type, int data0, int data1, int data2)
 	//ScopedLock locker( m_PacketLocker );
 
 	GenericStall(1);
-	PacketTagType& tag = (PacketTagType&)RingBuffer[s_WritePos.load(std::memory_order_relaxed)];
+	PacketTagType& tag = (PacketTagType&)RingBuffer[LOCAL_WRITE_POS];
 
 	tag.command = static_cast<u32>(type);
 	tag.data[0] = data0;
@@ -887,7 +945,12 @@ void MTGS::SendSimpleGSPacket(Command type, u32 offset, u32 size, GIF_PATH path)
 	{
 		s_CopyDataTally += size / 16;
 		if (s_CopyDataTally > 0x2000)
+		{
+#ifdef ARCH_WASM
+			vu1Thread.Publish();
+#endif
 			SetEvent();
+		}
 	}
 }
 
@@ -896,7 +959,7 @@ void MTGS::SendPointerPacket(Command type, u32 data0, void* data1)
 	//ScopedLock locker( m_PacketLocker );
 
 	GenericStall(1);
-	PacketTagType& tag = (PacketTagType&)RingBuffer[s_WritePos.load(std::memory_order_relaxed)];
+	PacketTagType& tag = (PacketTagType&)RingBuffer[LOCAL_WRITE_POS];
 
 	tag.command = static_cast<u32>(type);
 	tag.data[0] = data0;
@@ -932,6 +995,9 @@ void MTGS::WaitForClose()
 	if (!IsOpen())
 		return;
 
+#ifdef ARCH_WASM
+	vu1Thread.Publish();
+#endif
 	// ask the thread to stop processing work, by clearing the open flag
 	s_open_flag.store(false, std::memory_order_release);
 
