@@ -758,6 +758,76 @@ vifOp(vifCode_Unpack)
 	return 0;
 }
 
+#ifdef ARCH_WASM
+// vifTransferLoop() for VIF1, from between two codes, over the codes that nearly all of a frame's data moves are made
+// of: the same handlers without a call through the table and a trip through memory for each. Returns how many words it
+// did; the loop does the next one, of whatever kind.
+u32 vif1FastCodes(const u32* data, u32 size)
+{
+	const u32* const start = data;
+	const u32* const end = data + size;
+	while (data < end)
+	{
+		const u32 code = data[0], cmd = code >> 24; // with the interrupt bit
+		switch (cmd)
+		{
+			case 0x00: // NOP: a run of them at once, games pad with them
+			{
+				if (vif1.queued_program)
+					return data - start;
+				const u32* next = data + 1;
+				while (next < end && !(next[0] >> 24))
+					next++;
+				if (next < end && ((next[0] >> 24) & 0x7f) == 0x6 && (next[0] & 0x1)) // MSKPATH3: vifCode_Nop()
+					next--;
+				if (next == data)
+					return data - start;
+				vif1Regs.code = next[-1];
+				data = next;
+				continue;
+			}
+			case 0x01: // STCYCL
+				vif1Regs.code = code;
+				vif1Regs.cycle.cl = static_cast<u8>(code);
+				vif1Regs.cycle.wl = static_cast<u8>(code >> 8);
+				data++;
+				continue;
+			case 0x10: // FLUSHE
+			case 0x11: // FLUSH
+			case 0x14: // MSCAL
+			case 0x17: // MSCNT
+			{
+				vif1Regs.code = code;
+				vif1.cmd = cmd;
+				vif1.vifpacketsize = end - data;
+				data += (cmd == 0x17) ? vifCode_MSCNT<1>(0, data) :
+						(cmd == 0x14) ? vifCode_MSCAL<1>(0, data) :
+						(cmd == 0x11) ? vifCode_Flush<1>(0, data) :
+										vifCode_FlushE<1>(0, data);
+				if (vif1.cmd || vif1.vifstalled.enabled)
+					return data - start;
+				continue;
+			}
+			default:
+				if (cmd < 0x60 || cmd > 0x7f || vifCmdHandler[1][cmd] != vifCode_Unpack<1>)
+					return data - start;
+				vif1Regs.code = code;
+				vif1.cmd = cmd;
+				vif1.vifpacketsize = end - data;
+				vifUnpackSetup<1>(data);
+				if (++data == end)
+					return size;
+				vif1.vifpacketsize = end - data;
+				data += nVifUnpack<1>(reinterpret_cast<const u8*>(data));
+				if (vif1.cmd || vif1.vifstalled.enabled)
+					return data - start;
+				continue;
+		}
+	}
+	return size;
+}
+#endif
+
 //------------------------------------------------------------------
 // Vif0/Vif1 Code Tables
 //------------------------------------------------------------------

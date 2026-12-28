@@ -128,6 +128,10 @@ typedef int FnType_VifCmdHandler(int pass, const u32 *data);
 typedef FnType_VifCmdHandler* Fnptr_VifCmdHandler;
 
 alignas(16) extern const Fnptr_VifCmdHandler vifCmdHandler[2][128];
+#ifdef ARCH_WASM
+// Vif_Codes.cpp
+extern u32 vif1FastCodes(const u32* data, u32 size);
+#endif
 
 __fi static int _limit(int a, int max)
 {

@@ -556,11 +556,22 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	MTVU_LOG("MTVU - ExecuteVU!");
 	Get_MTVUChanges(); // Clear any pending interrupts
 	ReserveSpace(5);
+#ifdef ARCH_WASM
+	// Not word by word through m_write_pos, in memory.
+	u32* const dst = GetWritePtr();
+	dst[0] = MTVU_VU_EXECUTE;
+	dst[1] = vu_addr;
+	dst[2] = vif_top;
+	dst[3] = vif_itop;
+	dst[4] = fbrst;
+	m_write_pos += 5;
+#else
 	Write(MTVU_VU_EXECUTE);
 	Write(vu_addr);
 	Write(vif_top);
 	Write(vif_itop);
 	Write(fbrst);
+#endif
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
@@ -592,26 +603,51 @@ void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* dat
 	MTVU_LOG("MTVU - VifUnpack!");
 	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
 	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size));
-	Write(MTVU_VIF_UNPACK);
-	Write(&_vif.tag, vif_copy_size);
-	WriteRegs(&_vifRegs);
-	Write(size);
 #ifdef ARCH_WASM
+	// In one go, not word by word through m_write_pos, in memory.
+	u32* dst = GetWritePtr();
+	const u32* const start = dst;
+	*dst++ = MTVU_VIF_UNPACK;
+	memcpy(dst, &_vif.tag, vif_copy_size);
+	dst += size_u32(vif_copy_size);
+	VIFregistersMTVU* const regs = reinterpret_cast<VIFregistersMTVU*>(dst);
+	regs->cycle = _vifRegs.cycle;
+	regs->mode = _vifRegs.mode;
+	regs->num = _vifRegs.num;
+	regs->mask = _vifRegs.mask;
+	regs->top = _vifRegs.top;
+	regs->itop = _vifRegs.itop;
+	dst += size_u32(sizeof(VIFregistersMTVU));
+	*dst++ = size;
 	// Inline: most are a few hundred bytes, and memory.copy is a call out of wasm.
+	const u32 words = size_u32(size);
 	if (size <= 1024)
 	{
-		u32* dst = GetWritePtr();
-		const u32 words = size_u32(size);
 		u32 i = 0;
+		for (; i + 16 <= words; i += 16)
+		{
+			const v128_t a = wasm_v128_load(data + i * 4), b = wasm_v128_load(data + i * 4 + 16);
+			const v128_t c = wasm_v128_load(data + i * 4 + 32), d = wasm_v128_load(data + i * 4 + 48);
+			wasm_v128_store(&dst[i], a);
+			wasm_v128_store(&dst[i + 4], b);
+			wasm_v128_store(&dst[i + 8], c);
+			wasm_v128_store(&dst[i + 12], d);
+		}
 		for (; i + 4 <= words; i += 4)
 			wasm_v128_store(&dst[i], wasm_v128_load(data + i * 4));
 		for (; i < words; i++)
 			std::memcpy(&dst[i], data + i * 4, 4);
-		m_write_pos += words;
 	}
 	else
-#endif
+		memcpy(dst, data, size);
+	m_write_pos += static_cast<s32>(dst - start) + words;
+#else
+	Write(MTVU_VIF_UNPACK);
+	Write(&_vif.tag, vif_copy_size);
+	WriteRegs(&_vifRegs);
+	Write(size);
 	Write(data, size);
+#endif
 	CommitWritePos();
 	KickStart();
 }
