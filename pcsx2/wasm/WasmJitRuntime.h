@@ -20,6 +20,10 @@ int wasmjit_add_function(int instance, const char* name);
 void wasmjit_remove_function(int index);
 void wasmjit_release(int handle);
 int wasmjit_live_objects();
+int wasmjit_reserve_slots(size_t count);
+void wasmjit_clear_slots(int base, size_t count);
+int wasmjit_instantiate_at(int module, int base);
+int wasmjit_prewarm(const void* ptr, size_t len, const u32* turns, size_t count, u32 nop_slot, u32 ones, size_t ones_words, int pause_ms);
 char* wasmjit_engine();
 }
 

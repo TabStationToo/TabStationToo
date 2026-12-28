@@ -318,6 +318,7 @@ namespace WasmJit
 		void i32_shl() { op(0x74); }
 		void i32_shr_s() { op(0x75); }
 		void i32_shr_u() { op(0x76); }
+		void i32_rotr() { op(0x78); }
 		void i32_rotl() { op(0x77); }
 		void i64_add() { op(0x7c); }
 		void i64_sub() { op(0x7d); }
@@ -538,6 +539,26 @@ namespace WasmJit
 			b.byte(0x00); // no maximum: matches a growable table
 			b.uleb(min);
 		}
+		void import_global(std::string_view mod, std::string_view field, ValType type)
+		{
+			ByteBuffer& b = import_header(mod, field);
+			b.byte(0x03);
+			b.byte(static_cast<u8>(type));
+			b.byte(0x00); // immutable
+		}
+		// Puts functions first to first + count - 1 in the table when the module is instantiated, from the index in the
+		// imported global on.
+		void table_segment(u32 global, u32 first, u32 count)
+		{
+			m_elements.uleb(1);
+			m_elements.byte(0x00); // table 0
+			m_elements.byte(0x23);
+			m_elements.uleb(global);
+			m_elements.byte(0x0b);
+			m_elements.uleb(count);
+			for (u32 i = 0; i < count; i++)
+				m_elements.uleb(first + i);
+		}
 		u32 import_function(std::string_view mod, std::string_view field, u32 type)
 		{
 			ByteBuffer& b = import_header(mod, field);
@@ -601,6 +622,9 @@ namespace WasmJit
 				s.bytes(m_exports.data.data(), m_exports.data.size());
 				section(m, 7, s);
 			}
+
+			if (!m_elements.data.empty())
+				section(m, 9, m_elements);
 
 			// Branch hints: a custom section, which engines read only before the code section.
 			u32 hinted = 0;
@@ -670,6 +694,7 @@ namespace WasmJit
 		std::vector<std::vector<std::pair<u32, u8>>> m_hints; // per defined function: body offset, value
 		ByteBuffer m_exports;
 		u32 m_num_exports = 0;
+		ByteBuffer m_elements;
 		ByteBuffer m_names; // ascending function indices
 		u32 m_num_names = 0;
 	};

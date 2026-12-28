@@ -43,6 +43,7 @@
 
 #include "Common.h"
 #include "Counters.h"
+#include "PerformanceMetrics.h"
 #include "wasm/PerfCounters.h"
 #include "R5900OpcodeTables.h"
 #include "vtlb.h"
@@ -62,9 +63,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -95,6 +98,8 @@ namespace EEJit
 	bool g_ahead = true;
 	bool g_ahead_test = false;
 	bool g_background = true;
+	int g_hot_module = 1;
+	u64 g_sample_at = ~0ull;
 } // namespace EEJit
 
 namespace CodeWrites
@@ -120,7 +125,7 @@ namespace CodeWrites
 		constexpr size_t kPageBytes = 4096;
 		// Per vsync; the next ones at the next vsync. Reading more costs more than it is worth for a safety net: all of
 		// SVR 2011's 664 pages each vsync took 1.8 % of the EE thread.
-		constexpr size_t kMaxPagesPerCheck = 128;
+		constexpr size_t kMaxPagesPerCheck = 32;
 
 		u32 NewGeneration()
 		{
@@ -162,12 +167,17 @@ namespace CodeWrites
 		}
 	}
 
+	void NoteCodePages()
+	{
+		for (const CodePage& p : s_code_pages)
+			g_gen[p.page] = 0;
+	}
+
 	void CheckPages()
 	{
 		if (g_guard == 0)
 		{
-			for (const CodePage& p : s_code_pages)
-				g_gen[p.page] = 0;
+			NoteCodePages();
 			return;
 		}
 
@@ -228,7 +238,18 @@ namespace
 	constexpr u32 kFnLeanEndReg = 3; // ... JR and JALR
 	constexpr u32 kFnSideExit = 4; // a memory access C++ has to do (EmitSideExitFunction())
 	constexpr u32 kFnSideExitSlot = 5; // ... in a taken branch's delay slot
-	constexpr u32 kFnFirstBlock = 6;
+	// The rare ways out of a block, shared: in each block they were two thirds of its code.
+	constexpr u32 kFnEntryFail = 6; // its one compare at the entry failed (EmitEntryFailFunction())
+	constexpr u32 kFnDue = 7; // an event is due (EmitDueFunction())
+	constexpr u32 kFnRegSlow = 8; // JR or JALR to the last branch's target too (EmitRegSlowFunction())
+	constexpr u32 kFnSpin = 9; // an idle loop site to look at (EmitSpinFunction())
+	constexpr u32 kFnDueStay = 10; // an event is due before a block that follows in the function (EmitDueStayFunction())
+	// The same for a function that has the cycles in locals (BlockCompiler::m_lc).
+	constexpr u32 kFnEntryFailC = 11;
+	constexpr u32 kFnSideExitC = 12;
+	constexpr u32 kFnSideExitSlotC = 13;
+	constexpr u32 kFnHost = 14; // where an address outside of the main RAM is (EmitHostFunction())
+	constexpr u32 kFnFirstBlock = 15;
 
 	struct EntryDesc;
 	struct Group
@@ -253,6 +274,31 @@ namespace
 	uptr s_vmap_base = 0;
 	// The speedhacks that blocks are compiled for (EmitInlineEnd()); CheckSpeedhacks() drops them all on a change.
 	s8 s_cycle_rate = 0;
+	// Parts of the guest's address space that are (nearly always) one piece of memory, page after page: the hot module's
+	// accesses there need no table (BlockCompiler::EmitDirectAddress()). NoteMapping() sees when that ends.
+	struct DirectRegion
+	{
+		u32 base, size;
+	};
+	constexpr DirectRegion kDirect[] = {{0, Ps2MemSize::MainRam}, {0x70000000, Ps2MemSize::Scratch}, {0x80000000, Ps2MemSize::MainRam}};
+	constexpr u32 kRegionRam = 0, kRegionScratch = 1, kNumRegions = 3;
+	bool s_direct = false;
+	bool s_remapped = true; // look again
+	u32 RamBase() { return static_cast<u32>(reinterpret_cast<uptr>(eeMem->Main)); }
+	u32 RegionHost(u32 region)
+	{
+		return static_cast<u32>(reinterpret_cast<uptr>(region == kRegionScratch ? eeMem->Scratch : eeMem->Main));
+	}
+	bool IsDirectRegion(u32 region)
+	{
+		for (u32 a = 0; a < kDirect[region].size; a += VTLB_PAGE_SIZE)
+		{
+			const VTLBVirtual vmv = vtlbdata.vmap[(kDirect[region].base + a) >> VTLB_PAGE_BITS];
+			if (vmv.isHandler(kDirect[region].base + a) || vmv.assumePtr(kDirect[region].base + a) != RegionHost(region) + a)
+				return false;
+		}
+		return !(RegionHost(region) & VTLB_PAGE_MASK);
+	}
 	bool s_wait_loop = true;
 
 	// Statistics.
@@ -317,8 +363,14 @@ namespace
 		u32 host;
 		u32 words;
 		u32 result; // 1: the block is out of date
-		u32 warm_turns; // of the loop that uses up V8's tiering budget: kWarmTurns the first time, then 0
-		bool ran = false;
+		u32 factor; // the cycle factor it was compiled for (CycleFactor())
+		u32 pc;
+		// While s_sampling: the block the last runs went on to, and how many of them (NoteHop()).
+		u32 next = 0;
+		u32 next_runs = 0;
+		u32 sample = 0, sample_gen = 0; // the last sample it ran in, and its page's generation when it was compared then
+		bool moved = false; // the hot module has the block: this copy always hands over to the cache's
+		u32 warm_turns; // how many times the block still has to fail its check to use up V8's tiering budget
 		std::unique_ptr<u32[]> code; // the words the block was compiled from
 	};
 
@@ -335,21 +387,37 @@ namespace
 	constexpr u32 kWarmOps = 16;
 	bool s_warm_tier = false; // the engine is V8
 
+
+
 	Group::~Group() = default;
 
-	// The loop that uses up the budget, `turns` times (a local, not 0).
-	void EmitWarmLoop(Function& f, u32 turns)
+	// For a block, whose way out through kFnEntryFail is last: how many times it fails its check first. Leaving charges
+	// the budget by the size of the baseline code up to there: 1.6 to 3.1 bytes for each of the WebAssembly function's,
+	// and 55 for each of `ops` (EmitWarmOps()). all: at least the whole budget; else about 0.5 MB less, as above.
+	u32 WarmTurns(size_t body, u32 ops, bool all)
+	{
+		return static_cast<u32>(all ? 13500000 / (body * 16 / 10 + ops * 55) : 12500000 / (body * 24 / 10 + ops * 55));
+	}
+
+	// Code that is large in V8's baseline tier, never runs, and is not there once optimized: fewer turns.
+	constexpr u32 kBlockWarmOps = 64;
+	void EmitWarmOps(Function& f, u32 ops)
 	{
 		const u32 junk = f.local(ValType::V128);
-		f.loop();
 		f.block();
 		f.i32_const(1); // always; V8's optimizing compiler drops the code after it, its baseline one does not
 		f.br_if(0);
 		f.local_get(junk);
-		for (u32 i = 0; i < kWarmOps; i++)
+		for (u32 i = 0; i < ops; i++)
 			f.simd(WasmJit::Simd::I8x16Popcnt);
 		f.local_set(junk);
 		f.end();
+	}
+	// The loop that uses up the budget, `turns` times (a local, not 0).
+	void EmitWarmLoop(Function& f, u32 turns)
+	{
+		f.loop();
+		EmitWarmOps(f, kWarmOps);
 		f.local_get(turns);
 		f.i32_const(1);
 		f.i32_sub();
@@ -371,12 +439,90 @@ namespace
 		f.end();
 	}
 
+	// What the interpreter multiplies an instruction's cycles by (execI()). Blocks are compiled for one value:
+	// NoteConfig() makes them all check it again when it changes.
+	u32 CycleFactor() { return 2 - ((cpuRegs.CP0.n.Config >> 18) & 1); }
+
+	// Which block goes on to which, while s_sampling (HotVsync()): every entry's compare fails then.
+	bool s_sampling = false;
+	EntryDesc* s_last_run = nullptr;
+	u32 s_sample = 0; // counts them
+	bool s_probing = false; // only which blocks outside of the hot module run: each one's compare fails once
+	std::unordered_set<u32> s_hot_blocks; // the blocks in the hot module
+	size_t s_outside = 0;
+	struct Hops
+	{
+		std::unordered_map<u64, u32> count; // from << 32 | to
+		std::unordered_map<u32, u32> index; // of the blocks in `order`
+		std::vector<u32> words; // their lengths
+		std::vector<u32> order; // the blocks as they first ran
+		std::vector<std::array<u32, 32>> regs; // ... and the registers then, to guess what they access
+	} s_hops;
+
+	void FlushHop(EntryDesc* from)
+	{
+		if (from->next_runs)
+			s_hops.count[(static_cast<u64>(from->pc) << 32) | from->next] += from->next_runs;
+		from->next_runs = 0;
+	}
+
+	// True when the block's code was compared already in this sample.
+	bool NoteHop(EntryDesc* desc)
+	{
+		if (EntryDesc* const last = s_last_run)
+		{
+			*last->checked = kNeverChecked;
+			// Not when a copy of the block inside another one (BlockCompiler::EmitFollow()) hands over to the block.
+			if (last->pc != desc->pc || last == desc)
+			{
+				if (last->next != desc->pc)
+				{
+					FlushHop(last);
+					last->next = desc->pc;
+				}
+				last->next_runs++;
+			}
+		}
+		s_last_run = desc;
+		if (desc->sample != s_sample && s_hops.index.try_emplace(desc->pc, static_cast<u32>(s_hops.order.size())).second)
+		{
+			s_hops.order.push_back(desc->pc);
+			s_hops.words.push_back(desc->words);
+			std::array<u32, 32>& regs = s_hops.regs.emplace_back();
+			for (u32 i = 0; i < 32; i++)
+				regs[i] = cpuRegs.GPR.r[i].UL[0];
+		}
+		const u32 gen = CodeWrites::Current(desc->host >> 12);
+		if (desc->sample == s_sample && desc->sample_gen == gen)
+		{
+			*desc->checked = gen;
+			desc->result = 0;
+			return true;
+		}
+		desc->sample = s_sample;
+		desc->sample_gen = gen;
+		return false;
+	}
+
 	void CheckEntry(EntryDesc* desc)
 	{
 		s_entry_checks++;
-		desc->warm_turns = 0;
+		if (s_probing && *desc->checked == kNeverChecked && !s_hot_blocks.contains(desc->pc))
+			s_outside++;
+		if (s_sampling && !desc->moved && !s_remapped && NoteHop(desc))
+			return;
+		if (s_remapped) // CheckDirectRegions() first
+		{
+			desc->result = 1;
+			return;
+		}
+		if (desc->moved)
+		{
+			desc->result = 0;
+			return;
+		}
 		desc->result = 1;
-		if (vtlbdata.vmap[desc->vpage].raw() != desc->vmap_raw)
+		if (vtlbdata.vmap[desc->vpage].raw() != desc->vmap_raw || desc->factor != CycleFactor())
 		{
 			s_entry_remapped++;
 			return;
@@ -391,11 +537,6 @@ namespace
 			return;
 		*desc->checked = gen;
 		desc->result = 0;
-		if (!desc->ran)
-		{
-			desc->ran = true;
-			desc->warm_turns = s_warm_tier ? kWarmTurns : 0;
-		}
 	}
 
 	// Side exits: a block leaves for good where a memory access is not one of directly mapped, aligned memory. The
@@ -1732,13 +1873,43 @@ namespace
 		}
 	};
 
+	// What the hot module is made of (HotVsync()).
+	struct HotPlan
+	{
+		std::vector<std::pair<u32, bool>> roots; // the blocks to make functions of; true: with those that follow them
+		std::unordered_set<u32> functions; // ... the same, to look up
+		std::unordered_map<u32, std::vector<u32>> follow; // the blocks that (nearly) only this one goes on to
+		size_t blocks = 0;
+		const Hops* hops = nullptr;
+	};
+
+	// Where the code of a page is for the block compiler.
+	struct CodePlace
+	{
+		u32 page;
+		const u32* host;
+		const u32* host_addr;
+		u64 vmap_raw;
+		const PageCuts* cuts;
+	};
+
+	struct CodeRegion
+	{
+		u32 pc, words;
+		const u32 *from, *host_addr;
+		bool tracked;
+	};
+
 	class BlockCompiler
 	{
+		struct Follower;
+
 	public:
 		// host_page: the page's words to compile; host_addr: where the page is in memory (the same unless the words are
 		// a copy, taken for code generated on another thread: `deferred`, see CompileJob).
 		BlockCompiler(u32 type_v_v, u32 type_i_v, u32 page_vaddr, const u32* host_page, const u32* host_addr,
-			u64 vmap_raw, u32* checked, const CodeSnapshot* snap, const PageCuts& cuts)
+			u64 vmap_raw, u32* checked, const CodeSnapshot* snap, const PageCuts& cuts, u32 cycle_factor,
+			const HotPlan* plan)
 			: m_tvv(type_v_v)
 			, m_tiv(type_i_v)
 			, m_page(page_vaddr)
@@ -1748,10 +1919,12 @@ namespace
 			, m_deferred(snap != nullptr)
 			, m_snap(snap)
 			, m_checked(checked)
-			, m_cuts(cuts)
+			, m_cuts(&cuts)
+			, m_plan(plan)
 			, m_fn(0)
 			, m_regs(m_fn, ValType::I64, kNumRegs, &RegAddr)
 		{
+			m_fc = cycle_factor;
 			m_a = m_fn.local(ValType::I32);
 			m_j = m_fn.local(ValType::I32);
 			m_cyc = m_fn.local(ValType::I32);
@@ -1765,7 +1938,7 @@ namespace
 	private:
 		u32 Word(u32 pc) const { return m_host[(pc - m_page) >> 2]; }
 		// Whether a block that started before pc stops there (PageCuts).
-		bool Cut(u32 pc) const { return m_cuts.cut[(pc - m_page) >> 2]; }
+		bool Cut(u32 pc) const { return m_cuts->cut[(pc - m_page) >> 2]; }
 
 		// The furthest word the block can read (exclusive), following the same rules as Compile().
 		u32 Scan(u32 start)
@@ -1827,30 +2000,43 @@ namespace
 
 		static bool ShortEntries() { return !(EEJit::g_dbgmask & 0x10000000) && s_link; }
 
+		std::unique_ptr<EntryDesc> MakeEntryDesc(u32 start, u32 end)
+		{
+			const u32 host = Addr(m_host_addr) + (start - m_page);
+			const u32 page = host >> 12;
+			if (!ShortEntries() || page != (host + (end - start) - 1) >> 12)
+				return nullptr;
+			const u32 words = (end - start) >> 2;
+			const u32* const from = &m_host[(start - m_page) >> 2];
+			m_regions.push_back({start, words, from, m_host_addr + ((start - m_page) >> 2), true});
+			if (!m_deferred)
+				CodeWrites::AddCodePage(page);
+			*m_checked = kNeverChecked;
+			auto desc = std::make_unique<EntryDesc>();
+			desc->vmap_raw = m_vmap_raw;
+			desc->checked = m_checked;
+			desc->vpage = m_page >> 12;
+			desc->host = host;
+			desc->words = words;
+			desc->factor = m_fc;
+			desc->pc = start;
+			desc->result = 1;
+			desc->warm_turns = 0;
+			desc->code.reset(new u32[words]);
+			std::memcpy(desc->code.get(), from, words * 4);
+			return desc;
+		}
+
 		// The block's entry: one compare, of the generation its page has (CodeWrites.h; a change of the page's mapping
 		// also gives it a new one, NoteMapping()) with the one it had when the code was last compared. Everything else
 		// is after the block's code (EmitEntryEnd()), which SlowIf(0) here goes to. False if the block is not
 		// in one host page: EmitEntryChecks() then.
 		bool EmitEntry(u32 start, u32 end)
 		{
-			const u32 host = Addr(m_host_addr) + (start - m_page);
-			const u32 page = host >> 12;
-			if (!ShortEntries() || page != (host + (end - start) - 1) >> 12)
+			m_entry_desc = MakeEntryDesc(start, end);
+			if (!m_entry_desc)
 				return false;
-			m_region_start = start;
-			m_region_words = (end - start) >> 2;
-			m_tracked = true;
-			if (!m_deferred)
-				CodeWrites::AddCodePage(page);
-			*m_checked = kNeverChecked;
-			m_entry_desc = std::make_unique<EntryDesc>();
-			m_entry_desc->vmap_raw = m_vmap_raw;
-			m_entry_desc->checked = m_checked;
-			m_entry_desc->vpage = m_page >> 12;
-			m_entry_desc->host = host;
-			m_entry_desc->words = m_region_words;
-			m_entry_desc->code.reset(new u32[m_region_words]);
-			std::memcpy(m_entry_desc->code.get(), &m_host[(start - m_page) >> 2], m_region_words * 4);
+			const u32 page = m_entry_desc->host >> 12;
 			Function& f = m_fn;
 			f.block();
 			f.i32_const(0);
@@ -1862,32 +2048,16 @@ namespace
 			return true;
 		}
 
-		void EmitEntryEnd(u32 start)
+		void EmitEntryEnd()
 		{
 			Function& f = m_fn;
 			f.i32_const(0);
 			f.return_();
 			f.end();
+			if (s_warm_tier)
+				EmitWarmOps(f, kBlockWarmOps);
 			f.i32_const(static_cast<s32>(Addr(m_entry_desc.get())));
-			f.i32_const(static_cast<s32>(FnIndex(&CheckEntry)));
-			f.call_indirect(m_tiv, 0);
-			f.i32_const(0);
-			f.i32_load(Addr(&m_entry_desc->result));
-			f.if_();
-			f.i32_const(1);
-			f.return_();
-			f.end();
-			if (s_warm_tier && !(EEJit::g_dbgmask & 0x20000000))
-			{
-				f.i32_const(0);
-				f.i32_load(Addr(&m_entry_desc->warm_turns));
-				f.local_tee(m_a);
-				f.if_();
-				EmitWarmLoop(f, m_a);
-				f.end();
-			}
-			// Again from the start, which passes now.
-			m_links.push_back({f.return_call_patchable(), start});
+			f.patch_func(f.return_call_patchable(), kFnEntryFail);
 		}
 
 		void EmitEntryChecks(u32 start, u32 end)
@@ -1903,11 +2073,9 @@ namespace
 			SlowIf(0);
 			const u32 host = Addr(m_host_addr) + (start - m_page);
 			const u32 nwords = (end - start) >> 2;
-			m_region_start = start;
-			m_region_words = nwords;
 			// No write to the page since the last compare (CodeWrites.h).
 			const bool tracked = CodeWrites::EmitSkipCompare(f, host, nwords * 4, m_checked, m_a, !m_deferred);
-			m_tracked = tracked;
+			m_regions.push_back({start, nwords, &m_host[(start - m_page) >> 2], m_host_addr + ((start - m_page) >> 2), tracked});
 			// Same code (CompareCode()).
 			m_cmp_desc.reset(new u32[3 + nwords]);
 			m_cmp_desc[0] = host;
@@ -1929,6 +2097,130 @@ namespace
 			f.end();
 		}
 
+		// Blocks that the one being compiled goes on to in this function (HotPlan::follow): their code is after its own,
+		// and every exit to one branches there (EmitGoOn()).
+		struct Follower
+		{
+			u32 pc;
+			u32 label; // the function's depth inside the wasm block to leave
+			bool used = false, test_due = false, chk_set = false;
+			u64 loaded = ~0ull; // registers in locals at every exit
+		};
+
+		Follower* Follows(u32 pc)
+		{
+			if (!m_fc)
+				return nullptr;
+			for (Follower& w : m_followers)
+			{
+				if (w.pc == pc)
+					return &w;
+			}
+			return nullptr;
+		}
+
+		// Goes on with a following block, with every register and cycle written as where a block ends, but what is in
+		// locals stays there. tested: right after a taken branch's event test.
+		void EmitGoOn(Follower& w, bool tested)
+		{
+			Function& f = m_fn;
+			EEJIT_CHECK(Regs().dirty == 0);
+			if (!m_lc)
+				LoadLc();
+			if (!tested && (m_pending || m_cyc_dirty))
+			{
+				f.local_get(m_lrem);
+				AddPending();
+				f.local_set(m_lrem);
+			}
+			if (m_cyc_dirty)
+			{
+				f.i32_const(0);
+				f.local_set(m_cyc);
+			}
+			if (tested && m_chk_set)
+			{
+				f.i32_const(0);
+				f.local_set(m_chk);
+			}
+			w.used = true;
+			w.test_due |= !tested && m_test_due;
+			w.chk_set |= !tested && m_chk_set;
+			w.loaded &= Regs().loaded;
+			f.br(f.depth() - w.label);
+		}
+
+		// The block at `start` and those that follow it.
+		void EmitBlock(u32 start)
+		{
+			Function& f = m_fn;
+			std::vector<Follower> followers;
+			if (m_follows)
+			{
+				const auto it = m_plan->follow.find(start);
+				CodePlace place;
+				for (size_t i = it != m_plan->follow.end() ? it->second.size() : 0; i-- > 0;)
+				{
+					if (!m_place(it->second[i], &place))
+						continue;
+					f.block();
+					followers.push_back({it->second[i], f.depth()});
+				}
+			}
+			m_followers = followers;
+			EmitBody(start);
+			followers = std::exchange(m_followers, {});
+			while (!followers.empty())
+			{
+				const Follower w = followers.back();
+				followers.pop_back();
+				f.end();
+				if (!w.used)
+				{
+					f.unreachable();
+					continue;
+				}
+				EmitFollower(w);
+			}
+		}
+
+		void EmitFollower(const Follower& w)
+		{
+			Function& f = m_fn;
+			CodePlace place;
+			EEJIT_CHECK(m_place(w.pc, &place));
+			m_page = place.page;
+			m_host = place.host;
+			m_host_addr = place.host_addr;
+			m_vmap_raw = place.vmap_raw;
+			m_cuts = place.cuts;
+			m_checked = m_new_checked();
+			m_done.insert(w.pc);
+			m_pending = 0;
+			m_cyc_dirty = false;
+			m_test_due = w.test_due;
+			m_chk_set = w.chk_set;
+			m_fc = m_plan_factor;
+			m_lc = true;
+			Regs() = {w.loaded, 0};
+			auto desc = MakeEntryDesc(w.pc, Scan(w.pc));
+			EEJIT_CHECK(desc);
+			f.i32_const(0);
+			f.i32_load(Addr(&CodeWrites::g_gen[desc->host >> 12]));
+			f.i32_const(0);
+			f.i32_load(Addr(m_checked));
+			f.i32_ne();
+			f.if_unlikely();
+			f.i32_const(static_cast<s32>(Addr(desc.get())));
+			f.local_get(m_lcyc);
+			f.local_get(m_lrem);
+			f.local_get(m_llast);
+			f.patch_func(f.return_call_patchable(), kFnEntryFailC);
+			f.end();
+			m_follow_descs.push_back(std::move(desc));
+			EmitBlock(w.pc);
+		}
+
 		// After a generated store to the host address in the low half of m_v (aligned: one page).
 		void EmitNoteWrite()
 		{
@@ -1940,6 +2232,7 @@ namespace
 		// ---- cycles -------------------------------------------------------------------------------------------
 		void RefreshFactor()
 		{
+			m_fc = 0;
 			Function& f = m_fn;
 			f.i32_const(2);
 			f.i32_const(0);
@@ -1952,17 +2245,117 @@ namespace
 			f.local_set(m_f);
 		}
 
+		// Pushes `cycles` as cpuBlockCycles counts them.
+		void PushCycles(u32 cycles)
+		{
+			if (m_fc)
+			{
+				m_fn.i32_const(static_cast<s32>(cycles * m_fc));
+				return;
+			}
+			m_fn.i32_const(static_cast<s32>(cycles));
+			m_fn.local_get(m_f);
+			m_fn.i32_mul();
+		}
+
 		void PushPending()
 		{
+			PushCycles(m_pending);
+		}
+
+		// ---- cycles in locals -----------------------------------------------------------------------------------
+		// In a function of the hot module, from its first branch to a block that follows: m_lcyc is cpuRegs.cycle, m_lrem
+		// cpuBlockCycles and m_llast the last branch's target, all three out of date in memory until StoreLc().
+		void PushCycle()
+		{
+			if (m_lc)
+			{
+				m_fn.local_get(m_lcyc);
+				return;
+			}
+			m_fn.i32_const(0);
+			m_fn.i64_load(Addr(&cpuRegs.cycle));
+		}
+		void PushBlockCycles()
+		{
+			if (m_lc)
+			{
+				m_fn.local_get(m_lrem);
+				return;
+			}
+			m_fn.i32_const(0);
+			m_fn.i32_load(Addr(intJitBlockCycles()));
+		}
+		void PushLastTarget()
+		{
+			if (m_lc)
+			{
+				m_fn.local_get(m_llast);
+				return;
+			}
+			m_fn.i32_const(0);
+			m_fn.i32_load(Addr(intJitLastBranchTo()));
+		}
+		void AddPending()
+		{
+			if (m_cyc_dirty)
+			{
+				m_fn.local_get(m_cyc);
+				m_fn.i32_add();
+			}
+			if (m_pending)
+			{
+				PushPending();
+				m_fn.i32_add();
+			}
+		}
+		void StoreLc()
+		{
 			Function& f = m_fn;
-			f.i32_const(m_pending);
-			f.local_get(m_f);
-			f.i32_mul();
+			f.i32_const(0);
+			f.local_get(m_lcyc);
+			f.i64_store(Addr(&cpuRegs.cycle));
+			f.i32_const(0);
+			f.local_get(m_lrem);
+			f.i32_store(Addr(intJitBlockCycles()));
+			f.i32_const(0);
+			f.local_get(m_llast);
+			f.i32_store(Addr(intJitLastBranchTo()));
+		}
+		// After a call that had them in memory.
+		void LoadLc()
+		{
+			Function& f = m_fn;
+			f.i32_const(0);
+			f.i64_load(Addr(&cpuRegs.cycle));
+			f.local_set(m_lcyc);
+			f.i32_const(0);
+			f.i32_load(Addr(intJitBlockCycles()));
+			f.local_set(m_lrem);
+			f.i32_const(0);
+			f.i32_load(Addr(intJitLastBranchTo()));
+			f.local_set(m_llast);
 		}
 
 		// Writes every pending cycle to cpuBlockCycles.
 		void FlushCycles()
 		{
+			if (m_lc)
+			{
+				m_fn.local_get(m_lrem);
+				AddPending();
+				m_fn.local_set(m_lrem);
+				StoreLc();
+				m_lc = false;
+				if (m_cyc_dirty)
+				{
+					m_fn.i32_const(0);
+					m_fn.local_set(m_cyc);
+				}
+				m_pending = 0;
+				m_cyc_dirty = false;
+				return;
+			}
 			if (!m_pending && !m_cyc_dirty)
 				return;
 			Function& f = m_fn;
@@ -1994,6 +2387,23 @@ namespace
 		// fast paths join, m_cyc + m_pending * factor is what is still pending on both.
 		void FlushCyclesSlowPath()
 		{
+			if (m_lc)
+			{
+				m_fn.local_get(m_lrem);
+				AddPending();
+				m_fn.local_set(m_lrem);
+				StoreLc(); // LoadLc() after the call
+				if (!m_pending && !m_cyc_dirty)
+					return;
+				m_fn.i32_const(0);
+				if (m_pending)
+				{
+					PushPending();
+					m_fn.i32_sub();
+				}
+				m_fn.local_set(m_cyc);
+				return;
+			}
 			if (!m_pending && !m_cyc_dirty)
 				return;
 			Function& f = m_fn;
@@ -2048,6 +2458,30 @@ namespace
 		void Reconcile(const RegState& target) { m_regs.Reconcile(target); }
 
 		// ---- helpers ------------------------------------------------------------------------------------------
+		// An event is due and the block at `pc` follows in this function: goes on there unless the event changed the PC.
+		void EmitDueStay(u32 pc)
+		{
+			Function& f = m_fn;
+			EEJIT_CHECK(m_lc);
+			f.i32_const(static_cast<s32>(pc));
+			f.local_get(m_lcyc);
+			f.local_get(m_lrem);
+			f.local_get(m_llast);
+			f.call(kFnDueStay);
+			f.i32_eqz();
+			f.if_unlikely();
+			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			f.end();
+			LoadLc();
+		}
+
+		void EmitPc(u32 pc)
+		{
+			m_fn.i32_const(0);
+			m_fn.i32_const(static_cast<s32>(pc));
+			m_fn.i32_store(Addr(&cpuRegs.pc));
+		}
+
 		void StorePcCode(u32 pc, u32 code)
 		{
 			Function& f = m_fn;
@@ -2495,8 +2929,7 @@ namespace
 				// Count += max(cycle - lastCOP0Cycle, 1); lastCOP0Cycle = cycle (even with rt $zero)
 				const u32 count = Addr(&cpuRegs.CP0.n.Count), last = Addr(&cpuRegs.lastCOP0Cycle);
 				f.i32_const(0);
-				f.i32_const(0);
-				f.i64_load(Addr(&cpuRegs.cycle));
+				PushCycle();
 				f.i32_const(0);
 				f.i64_load(last);
 				f.i64_sub();
@@ -2510,8 +2943,7 @@ namespace
 				f.i32_add();
 				f.i32_store(count);
 				f.i32_const(0);
-				f.i32_const(0);
-				f.i64_load(Addr(&cpuRegs.cycle));
+				PushCycle();
 				f.i64_store(last);
 				if (rt == 0)
 					return true;
@@ -2543,8 +2975,7 @@ namespace
 			if (rd == 9)
 			{
 				f.i32_const(0);
-				f.i32_const(0);
-				f.i64_load(Addr(&cpuRegs.cycle));
+				PushCycle();
 				f.i64_store(Addr(&cpuRegs.lastCOP0Cycle));
 			}
 			f.i32_const(0);
@@ -2616,6 +3047,8 @@ namespace
 			CallVoid(FnIndex(d.op->interpret));
 			if (!in_delay_slot)
 				CheckPc(pc + 4);
+			if (m_lc)
+				LoadLc();
 			m_regs.Invalidate(writes);
 			Reconcile(fast);
 		}
@@ -3572,38 +4005,57 @@ namespace
 				LoadGPR32(rs);
 				f.i32_const(Imm(code));
 				f.i32_add();
-				f.local_tee(m_a);
-				f.i32_const(12);
-				f.i32_shr_u();
-				f.i32_const(3);
-				f.i32_shl();
-				f.i64_load(static_cast<u32>(s_vmap_base));
-				f.local_get(m_a);
-				f.i64_extend_i32_u();
-				f.i64_add();
-				f.local_tee(m_v);
-				f.i64_const(0);
-				f.i64_lt_s();
-				SlowIf(0);
+				if (m_direct)
+				{
+					f.local_set(m_a);
+					EmitDirectAddress(m_a, GuessRegion(rs, Imm(code)), 15, 0, 0);
+				}
+				else
+				{
+					f.local_tee(m_a);
+					f.i32_const(12);
+					f.i32_shr_u();
+					f.i32_const(3);
+					f.i32_shl();
+					f.i64_load(static_cast<u32>(s_vmap_base));
+					f.local_get(m_a);
+					f.i64_extend_i32_u();
+					f.i64_add();
+					f.local_tee(m_v);
+					f.i64_const(0);
+					f.i64_lt_s();
+					SlowIf(0);
+				}
 				EEJIT_CHECK(Regs() == pre);
+				const u32 off = m_direct ? RamBase() : 0;
+				const auto host = [&] {
+					if (m_direct)
+					{
+						f.local_get(m_a);
+						return;
+					}
+					f.local_get(m_v);
+					f.i32_wrap_i64();
+				};
 				if (lq)
 				{
 					if (rt != 0)
 					{
 						f.i32_const(0);
-						f.local_get(m_v);
-						f.i32_wrap_i64();
-						f.v128_load(0);
+						host();
+						f.v128_load(off);
 						f.v128_store(Addr(&VU0.VF[rt]));
 					}
 				}
 				else
 				{
-					f.local_get(m_v);
-					f.i32_wrap_i64();
+					host();
 					LdV(Addr(&VU0.VF[rt]));
-					f.v128_store(0);
-					EmitNoteWrite();
+					f.v128_store(off);
+					if (m_direct)
+						EmitNoteDirectWrite(m_a);
+					else
+						EmitNoteWrite();
 				}
 			}
 			else
@@ -3618,6 +4070,8 @@ namespace
 			CallVoid(FnIndex(d.op->interpret));
 			if (!in_delay_slot)
 				CheckPc(pc + 4);
+			if (m_lc)
+				LoadLc();
 			SlowCalled();
 			if (o.type == C2::QMFC2 || o.type == C2::CFC2) // the GPRs the interpreter's function writes
 				Invalidate(rt);
@@ -3739,6 +4193,50 @@ namespace
 			return true;
 		}
 
+		// LQ and SQ in halves where the low one is in a local, or likely wanted there: the CPU can not pass on a store of
+		// 64 bits to a load of 128 that follows it, and waits until it is in the cache. Mostly a function's saved registers.
+		template <typename Host>
+		void EmitLoadQuad(u32 rt, u32 rs, const Host& host, u32 off)
+		{
+			Function& f = m_fn;
+			if (rs != 29)
+			{
+				f.i32_const(0);
+				host();
+				f.v128_load(off);
+				f.v128_store(GPR(rt));
+				Invalidate(rt);
+				return;
+			}
+			f.i32_const(0);
+			host();
+			f.i64_load(off + 8);
+			f.i64_store(GPRHi(rt));
+			host();
+			f.i64_load(off);
+			Set64(rt);
+		}
+		template <typename Host>
+		void EmitStoreQuad(u32 rt, const Host& host, u32 off)
+		{
+			Function& f = m_fn;
+			if (rt == 0 || !(Regs().loaded & (1ull << rt)))
+			{
+				host();
+				f.i32_const(0);
+				f.v128_load(GPR(rt));
+				f.v128_store(off);
+				return;
+			}
+			host();
+			Get64(rt);
+			f.i64_store(off);
+			host();
+			f.i32_const(0);
+			f.i64_load(GPRHi(rt));
+			f.i64_store(off + 8);
+		}
+
 		static bool WritesGpr(Kind k) { return k >= Kind::LB && k <= Kind::LQ; }
 
 		// Instructions EmitInstruction() emits without a call or a slow path, which a run may hold between its
@@ -3782,7 +4280,7 @@ namespace
 				if (static_cast<u32>(delta) & (quad ? 15u : mask))
 					break;
 				const s32 nlo = std::min(lo, delta), nhi = std::max(hi, delta + static_cast<s32>(size));
-				if (nhi - nlo > 4096)
+				if (nhi - nlo > 4096 - 16)
 					break;
 				lo = nlo;
 				hi = nhi;
@@ -3828,59 +4326,93 @@ namespace
 			const bool cyc_dirty0 = m_cyc_dirty;
 			f.block(); // done
 			f.block(); // access by access
-			// a = the first access's address; aligned, and [a + lo, a + hi) in one page
-			LoadGPR32(rs);
-			f.i32_const(Imm(code0));
-			f.i32_add();
-			if (quad)
+			if (m_direct)
 			{
-				f.i32_const(~0xf);
-				f.i32_and();
+				// m_hb = the first address accessed, or up to `mask` bytes before it, as an offset from the start of the RAM.
+				lo &= ~static_cast<s32>(mask);
+				LoadGPR32(rs);
+				f.i32_const(Imm(code0) + (quad ? 0 : lo));
+				f.i32_add();
+				if (quad)
+				{
+					f.i32_const(~0xf);
+					f.i32_and();
+					f.i32_const(lo);
+					f.i32_add();
+				}
+				f.local_set(m_hb);
+				EmitDirectAddress(m_hb, GuessRegion(rs, Imm(code0) + lo), mask, mask, static_cast<u32>(hi - lo) - 1);
+				if (stores)
+				{
+					// One page to note as written.
+					f.local_get(m_hb);
+					f.local_get(m_hb);
+					f.i32_const(hi - lo - 1);
+					f.i32_add();
+					f.i32_xor();
+					f.i32_const(12);
+					f.i32_shr_u();
+					SlowIf(0);
+				}
 			}
-			f.local_tee(m_a);
-			if (mask)
+			else
 			{
-				f.i32_const(static_cast<s32>(mask));
-				f.i32_and();
+				// a = the first access's address; aligned, and [a + lo, a + hi) in one page
+				LoadGPR32(rs);
+				f.i32_const(Imm(code0));
+				f.i32_add();
+				if (quad)
+				{
+					f.i32_const(~0xf);
+					f.i32_and();
+				}
+				f.local_tee(m_a);
+				if (mask)
+				{
+					f.i32_const(static_cast<s32>(mask));
+					f.i32_and();
+					SlowIf(0);
+					f.local_get(m_a);
+				}
+				f.i32_const(lo);
+				f.i32_add();
+				f.local_tee(m_a); // a + lo
+				f.local_get(m_a);
+				f.i32_const(hi - lo - 1);
+				f.i32_add();
+				f.i32_xor();
+				f.i32_const(12);
+				f.i32_shr_u();
 				SlowIf(0);
 				f.local_get(m_a);
+				f.i32_const(12);
+				f.i32_shr_u();
+				f.i32_const(3);
+				f.i32_shl();
+				f.i64_load(static_cast<u32>(s_vmap_base));
+				f.local_get(m_a);
+				f.i64_extend_i32_u();
+				f.i64_add();
+				f.local_tee(m_v);
+				f.i64_const(0);
+				f.i64_lt_s();
+				SlowIf(0);
+				EEJIT_CHECK(Regs() == pre);
+				f.local_get(m_v);
+				f.i32_wrap_i64();
+				f.local_set(m_hb); // the host address of a + lo
 			}
-			f.i32_const(lo);
-			f.i32_add();
-			f.local_tee(m_a); // a + lo
-			f.local_get(m_a);
-			f.i32_const(hi - lo - 1);
-			f.i32_add();
-			f.i32_xor();
-			f.i32_const(12);
-			f.i32_shr_u();
-			SlowIf(0);
-			f.local_get(m_a);
-			f.i32_const(12);
-			f.i32_shr_u();
-			f.i32_const(3);
-			f.i32_shl();
-			f.i64_load(static_cast<u32>(s_vmap_base));
-			f.local_get(m_a);
-			f.i64_extend_i32_u();
-			f.i64_add();
-			f.local_tee(m_v);
-			f.i64_const(0);
-			f.i64_lt_s();
-			SlowIf(0);
-			EEJIT_CHECK(Regs() == pre);
-			f.local_get(m_v);
-			f.i32_wrap_i64();
-			f.local_set(m_hb); // the host address of a + lo
 			for (u32 i = 0; i < run.size(); i++)
 			{
 				const RunOp& o = run[i];
 				if (o.size == 0)
 				{
 					EmitInstruction(pc + i * 4, o.code, o.d, false);
+					Track(o.code, o.d);
 					continue;
 				}
-				const u32 rt = Rt(o.code), off = static_cast<u32>(o.delta - lo);
+				Track(o.code, o.d);
+				const u32 rt = Rt(o.code), off = static_cast<u32>(o.delta - lo) + (m_direct ? RamBase() : 0);
 				m_pending += o.d.op->cycles;
 				s_native_instrs++;
 				auto host = [&] { f.local_get(m_hb); };
@@ -3893,16 +4425,13 @@ namespace
 					case Kind::LW: host(); f.i64_load32_s(off); Set64(rt); break;
 					case Kind::LWU: host(); f.i64_load32_u(off); Set64(rt); break;
 					case Kind::LD: host(); f.i64_load(off); Set64(rt); break;
-					case Kind::LQ: f.i32_const(0); host(); f.v128_load(off); f.v128_store(GPR(rt)); Invalidate(rt); break;
+					case Kind::LQ: EmitLoadQuad(rt, rs, host, off); break;
 					case Kind::LWC1: f.i32_const(0); host(); f.i32_load(off); f.i32_store(Addr(&fpuRegs.fpr[rt].UL)); break;
 					case Kind::SB: host(); LoadGPR32(rt); f.i32_store8(off); break;
 					case Kind::SH: host(); LoadGPR32(rt); f.i32_store16(off); break;
 					case Kind::SW: host(); LoadGPR32(rt); f.i32_store(off); break;
 					case Kind::SD: host(); LoadGPR64(rt); f.i64_store(off); break;
-					case Kind::SQ:
-						Writeback(rt); // stored from cpuRegs, all 128 bits
-						host(); f.i32_const(0); f.v128_load(GPR(rt)); f.v128_store(off);
-						break;
+					case Kind::SQ: EmitStoreQuad(rt, host, off); break;
 					case Kind::SWC1: host(); f.i32_const(0); f.i32_load(Addr(&fpuRegs.fpr[rt].UL)); f.i32_store(off); break;
 					default: EEJIT_CHECK(false); break;
 				}
@@ -3910,7 +4439,7 @@ namespace
 			if (stores)
 			{
 				f.local_get(m_hb); // one page
-				CodeWrites::EmitNoteWrite(f);
+				CodeWrites::EmitNoteWrite(f, m_direct ? RamBase() : 0);
 			}
 			f.br(1);
 			f.end(); // access by access
@@ -3941,6 +4470,113 @@ namespace
 				m_cyc_dirty = true;
 		}
 
+		// Turns the guest address in local `a` into an offset from the start of the main RAM, when it is in the region it
+		// is expected in: aligned (mask) and `last` bytes before the region's end or more. slow_mask: the alignment without
+		// which the interpreter has to do the access. The slow path is at depth 0.
+		void EmitDirectAddress(u32 a, u32 region, u32 mask, u32 slow_mask, u32 last)
+		{
+			Function& f = m_fn;
+			const DirectRegion& d = kDirect[region];
+			f.local_get(a);
+			if (d.base)
+			{
+				f.i32_const(static_cast<s32>(d.base));
+				f.i32_sub();
+			}
+			if (!last)
+			{
+				f.i32_const(static_cast<s32>(~(d.size - 1) | mask));
+				f.i32_and();
+			}
+			else
+			{
+				// Rotated, the bits that must be 0 are the highest.
+				const u32 shift = static_cast<u32>(std::popcount(mask));
+				if (shift)
+				{
+					f.i32_const(static_cast<s32>(shift));
+					f.i32_rotr();
+				}
+				f.i32_const(static_cast<s32>((d.size - last - 1) >> shift));
+				f.i32_gt_u();
+			}
+			f.if_unlikely();
+			EmitDirectMiss(a, slow_mask, last);
+			const u32 delta = RegionHost(region) - RamBase() - d.base;
+			if (delta)
+			{
+				f.else_();
+				f.local_get(a);
+				f.i32_const(static_cast<s32>(delta));
+				f.i32_add();
+				f.local_set(a);
+			}
+			f.end();
+		}
+		// In an `if` in the block of the slow path: somewhere else, usually the scratchpad or a mirror of the RAM.
+		void EmitDirectMiss(u32 a, u32 mask, u32 last)
+		{
+			Function& f = m_fn;
+			f.local_get(a);
+			f.i32_const(static_cast<s32>(mask));
+			f.i32_const(static_cast<s32>(last));
+			f.call(kFnHost);
+			f.local_tee(a);
+			f.i32_const(-1);
+			f.i32_eq();
+			SlowIf(1);
+		}
+		void EmitNoteDirectWrite(u32 a)
+		{
+			m_fn.local_get(a);
+			CodeWrites::EmitNoteWrite(m_fn, RamBase());
+		}
+
+		// The registers' values as sampled when the block started, as far as simple instructions change them: only a guess
+		// of what an address will be.
+		void Track(u32 code, const Decoded& d)
+		{
+			if (!m_direct)
+				return;
+			const u32 rs = Rs(code), rt = Rt(code), rd = Rd(code);
+			u32 to = 0, v = 0;
+			bool ok = false;
+			const auto set = [&](u32 r, bool known, u32 value) { to = r; ok = known; v = value; };
+			const auto known = [&](u32 r) { return (m_known >> r) & 1; };
+			switch (d.kind)
+			{
+				case Kind::ADDIU: case Kind::DADDIU: case Kind::ADDI: set(rt, known(rs), m_values[rs] + Imm(code)); break;
+				case Kind::ORI: set(rt, known(rs), m_values[rs] | ImmU(code)); break;
+				case Kind::ANDI: set(rt, known(rs), m_values[rs] & ImmU(code)); break;
+				case Kind::LUI: set(rt, true, code << 16); break;
+				case Kind::ADDU: case Kind::DADDU: set(rd, known(rs) && known(rt), m_values[rs] + m_values[rt]); break;
+				case Kind::SUBU: case Kind::DSUBU: set(rd, known(rs) && known(rt), m_values[rs] - m_values[rt]); break;
+				case Kind::OR: set(rd, known(rs) && known(rt), m_values[rs] | m_values[rt]); break;
+				case Kind::AND: set(rd, known(rs) && known(rt), m_values[rs] & m_values[rt]); break;
+				case Kind::SLL: set(rd, known(rt), m_values[rt] << Sa(code)); break;
+				default: break;
+			}
+			m_known = (m_known & ~static_cast<u32>(FallbackWrites(code))) | 1;
+			if (ok && to)
+			{
+				m_known |= 1u << to;
+				m_values[to] = v;
+			}
+		}
+
+		u32 GuessRegion(u32 rs, s32 offset) const
+		{
+			if ((m_known >> rs) & 1)
+			{
+				for (u32 i = 1; i < kNumRegions; i++)
+				{
+					if (m_values[rs] + offset - kDirect[i].base < kDirect[i].size)
+						return i;
+				}
+			}
+			return kRegionRam;
+		}
+
 		// An aligned access to directly mapped memory inline, and the unaligned LDL/LDR/SDL/SDR (the aligned
 		// doubleword they read or modify, with R5900OpcodeImpl.cpp's masks and shifts); anything else calls the
 		// interpreter's function, which redoes the whole instruction (nothing has been written yet).
@@ -3967,7 +4603,7 @@ namespace
 			const bool is_load = (d.kind >= Kind::LB && d.kind <= Kind::LQ) || d.kind == Kind::LDL || d.kind == Kind::LDR;
 			Ensure(rs);
 			if (d.kind == Kind::SQ)
-				Writeback(rt); // stored from cpuRegs, all 128 bits
+				;
 			else if (!is_load || d.kind == Kind::LDL || d.kind == Kind::LDR)
 			{
 				if (d.kind != Kind::LWC1 && d.kind != Kind::SWC1)
@@ -3984,60 +4620,80 @@ namespace
 				f.i32_const(~0xf);
 				f.i32_and();
 			}
-			f.local_tee(m_a);
-			if (align_mask)
+			const bool direct = m_direct && !unaligned;
+			if (direct)
 			{
-				f.i32_const(align_mask);
-				f.i32_and();
-				SlowIf(0);
+				f.local_set(m_a);
+				EmitDirectAddress(m_a, GuessRegion(rs, Imm(code)), align_mask, align_mask, 0);
+			}
+			else
+			{
+				f.local_tee(m_a);
+				if (align_mask)
+				{
+					f.i32_const(align_mask);
+					f.i32_and();
+					SlowIf(0);
+					f.local_get(m_a);
+				}
+				f.i32_const(12);
+				f.i32_shr_u();
+				f.i32_const(3);
+				f.i32_shl();
+				f.i64_load(static_cast<u32>(s_vmap_base));
 				f.local_get(m_a);
+				if (unaligned)
+				{
+					f.i32_const(~7);
+					f.i32_and();
+				}
+				f.i64_extend_i32_u();
+				f.i64_add();
+				f.local_tee(m_v);
+				f.i64_const(0);
+				f.i64_lt_s();
+				SlowIf(0);
 			}
-			f.i32_const(12);
-			f.i32_shr_u();
-			f.i32_const(3);
-			f.i32_shl();
-			f.i64_load(static_cast<u32>(s_vmap_base));
-			f.local_get(m_a);
-			if (unaligned)
-			{
-				f.i32_const(~7);
-				f.i32_and();
-			}
-			f.i64_extend_i32_u();
-			f.i64_add();
-			f.local_tee(m_v);
-			f.i64_const(0);
-			f.i64_lt_s();
-			SlowIf(0);
 			EEJIT_CHECK(Regs() == pre);
 
-			auto host = [&] { f.local_get(m_v); f.i32_wrap_i64(); };
+			const u32 off = direct ? RamBase() : 0;
+			auto host = [&] {
+				if (direct)
+				{
+					f.local_get(m_a);
+					return;
+				}
+				f.local_get(m_v);
+				f.i32_wrap_i64();
+			};
 			switch (d.kind)
 			{
-				case Kind::LB: host(); f.i32_load8_s(0); f.i64_extend_i32_s(); Set64(rt); break;
-				case Kind::LBU: host(); f.i64_load8_u(0); Set64(rt); break;
-				case Kind::LH: host(); f.i32_load16_s(0); f.i64_extend_i32_s(); Set64(rt); break;
-				case Kind::LHU: host(); f.i32_load16_u(0); f.i64_extend_i32_u(); Set64(rt); break;
-				case Kind::LW: host(); f.i64_load32_s(0); Set64(rt); break;
-				case Kind::LWU: host(); f.i64_load32_u(0); Set64(rt); break;
-				case Kind::LD: host(); f.i64_load(0); Set64(rt); break;
-				case Kind::LQ: f.i32_const(0); host(); f.v128_load(0); f.v128_store(GPR(rt)); Invalidate(rt); break;
-				case Kind::LWC1: f.i32_const(0); host(); f.i32_load(0); f.i32_store(Addr(&fpuRegs.fpr[rt].UL)); break;
-				case Kind::SB: host(); LoadGPR32(rt); f.i32_store8(0); break;
-				case Kind::SH: host(); LoadGPR32(rt); f.i32_store16(0); break;
-				case Kind::SW: host(); LoadGPR32(rt); f.i32_store(0); break;
-				case Kind::SD: host(); LoadGPR64(rt); f.i64_store(0); break;
-				case Kind::SQ:
-					EEJIT_CHECK(!m_regs.IsDirty(rt));
-					host(); f.i32_const(0); f.v128_load(GPR(rt)); f.v128_store(0);
-					break;
-				case Kind::SWC1: host(); f.i32_const(0); f.i32_load(Addr(&fpuRegs.fpr[rt].UL)); f.i32_store(0); break;
+				case Kind::LB: host(); f.i32_load8_s(off); f.i64_extend_i32_s(); Set64(rt); break;
+				case Kind::LBU: host(); f.i64_load8_u(off); Set64(rt); break;
+				case Kind::LH: host(); f.i32_load16_s(off); f.i64_extend_i32_s(); Set64(rt); break;
+				case Kind::LHU: host(); f.i32_load16_u(off); f.i64_extend_i32_u(); Set64(rt); break;
+				case Kind::LW: host(); f.i64_load32_s(off); Set64(rt); break;
+				case Kind::LWU: host(); f.i64_load32_u(off); Set64(rt); break;
+				case Kind::LD: host(); f.i64_load(off); Set64(rt); break;
+				case Kind::LQ: EmitLoadQuad(rt, rs, host, off); break;
+				case Kind::LWC1: f.i32_const(0); host(); f.i32_load(off); f.i32_store(Addr(&fpuRegs.fpr[rt].UL)); break;
+				case Kind::SB: host(); LoadGPR32(rt); f.i32_store8(off); break;
+				case Kind::SH: host(); LoadGPR32(rt); f.i32_store16(off); break;
+				case Kind::SW: host(); LoadGPR32(rt); f.i32_store(off); break;
+				case Kind::SD: host(); LoadGPR64(rt); f.i64_store(off); break;
+				case Kind::SQ: EmitStoreQuad(rt, host, off); break;
+				case Kind::SWC1: host(); f.i32_const(0); f.i32_load(Addr(&fpuRegs.fpr[rt].UL)); f.i32_store(off); break;
 				case Kind::LDL: case Kind::LDR: case Kind::SDL: case Kind::SDR: EmitUnaligned64(d.kind, rt); break;
 				default: break;
 			}
 			if ((d.kind >= Kind::SB && d.kind <= Kind::SQ) || d.kind == Kind::SWC1 || d.kind == Kind::SDL ||
 				d.kind == Kind::SDR)
-				EmitNoteWrite();
+			{
+				if (direct)
+					EmitNoteDirectWrite(m_a);
+				else
+					EmitNoteWrite();
+			}
 			f.br(1);
 			f.end(); // slow
 			const RegState fast = Regs();
@@ -4063,6 +4719,8 @@ namespace
 				CheckPc(pc + 4);
 			if (m_lean_slot)
 				EmitLeanSlotCheck();
+			if (m_lc)
+				LoadLc();
 			SlowCalled();
 			if (is_load) // the interpreter's function wrote rt
 				Invalidate(rt);
@@ -4078,12 +4736,15 @@ namespace
 			Function& f = m_fn;
 			WritebackAll();
 			f.i32_const(static_cast<s32>(pc));
-			f.i32_const(static_cast<s32>(pending));
-			f.local_get(m_f);
-			f.i32_mul();
+			PushCycles(pending);
 			if (m_cyc_dirty)
 			{
 				f.local_get(m_cyc);
+				f.i32_add();
+			}
+			if (m_lc)
+			{
+				f.local_get(m_lrem);
 				f.i32_add();
 			}
 			if (!m_lean_slot)
@@ -4092,6 +4753,13 @@ namespace
 				f.i32_const(static_cast<s32>(m_lean_target));
 			else
 				f.local_get(m_j);
+			if (m_lc)
+			{
+				f.local_get(m_lcyc);
+				f.local_get(m_llast);
+				f.patch_func(f.return_call_patchable(), m_lean_slot ? kFnSideExitSlotC : kFnSideExitC);
+				return;
+			}
 			f.patch_func(f.return_call_patchable(), m_lean_slot ? kFnSideExitSlot : kFnSideExit);
 		}
 
@@ -4159,7 +4827,9 @@ namespace
 
 		// The branch end of kFnLeanEnd for a known target, inline: a call from every taken branch is one more jump for
 		// the CPU to predict, and there are thousands. Pushes whether an event is due (nothing ran yet).
-		void EmitInlineEnd(u32 target)
+		// pc_later: the PC is left to be written where it is read (EmitPc()). other: not the last branch's target.
+		// follow: a block that follows in this function is next, which goes on with the cycles in locals.
+		void EmitInlineEnd(u32 target, bool pc_later = false, bool other = false, bool follow = false)
 		{
 			const auto push_target = [&] {
 				if (target != kAnyPc)
@@ -4168,27 +4838,16 @@ namespace
 					m_fn.local_get(m_j);
 			};
 			Function& f = m_fn;
-			const u32 bc = Addr(intJitBlockCycles());
-			const u32 last = Addr(intJitLastBranchTo());
-			f.i32_const(0);
-			f.i32_load(bc);
-			PushPending();
-			f.i32_add();
-			if (m_cyc_dirty)
-			{
-				f.local_get(m_cyc);
-				f.i32_add();
-			}
+			PushBlockCycles();
+			AddPending();
 			f.local_set(m_a);
-			f.i32_const(0); // the store's address
-			f.i32_const(0);
-			f.i64_load(Addr(&cpuRegs.cycle));
+			PushCycle();
 			// max(cycles >> 3, 1), and 1 more for the second update when the last branch had this target too (WaitLoop),
 			// of the 0 to 7 left
 			f.local_get(m_a);
 			f.i32_const(3);
 			f.i32_shr_u();
-			if (m_pending < 8)
+			if (m_pending * std::max(m_fc, 1u) < 8)
 			{
 				f.i32_const(1);
 				f.local_get(m_a);
@@ -4196,29 +4855,49 @@ namespace
 				f.i32_ge_u();
 				f.select();
 			}
-			if (s_wait_loop && target != kAnyPc)
+			if (s_wait_loop && target != kAnyPc && !other)
 			{
-				f.i32_const(0);
-				f.i32_load(last);
+				PushLastTarget();
 				f.i32_const(static_cast<s32>(target));
 				f.i32_eq();
 				f.i32_add();
 			}
 			f.i64_extend_i32_u();
 			f.i64_add();
-			f.local_tee(m_k);
-			f.i64_store(Addr(&cpuRegs.cycle));
-			f.i32_const(0);
-			f.local_get(m_a);
-			f.i32_const(7);
-			f.i32_and();
-			f.i32_store(bc);
-			f.i32_const(0);
-			push_target();
-			f.i32_store(last);
-			f.i32_const(0);
-			push_target();
-			f.i32_store(Addr(&cpuRegs.pc));
+			f.local_set(m_k);
+			if (follow)
+			{
+				f.local_get(m_k);
+				f.local_set(m_lcyc);
+				f.local_get(m_a);
+				f.i32_const(7);
+				f.i32_and();
+				f.local_set(m_lrem);
+				push_target();
+				f.local_set(m_llast);
+				m_lc = true;
+			}
+			else
+			{
+				f.i32_const(0);
+				f.local_get(m_k);
+				f.i64_store(Addr(&cpuRegs.cycle));
+				f.i32_const(0);
+				f.local_get(m_a);
+				f.i32_const(7);
+				f.i32_and();
+				f.i32_store(Addr(intJitBlockCycles()));
+				f.i32_const(0);
+				push_target();
+				f.i32_store(Addr(intJitLastBranchTo()));
+				if (!pc_later)
+				{
+					f.i32_const(0);
+					push_target();
+					f.i32_store(Addr(&cpuRegs.pc));
+				}
+				m_lc = false;
+			}
 			if (EEJit::g_trace)
 			{
 				f.i32_const(1);
@@ -4251,48 +4930,110 @@ namespace
 			if (target == kAnyPc && InlineEnds())
 			{
 				// The target of the last branch again may be a wait loop: below.
+				const bool lc = m_lc;
 				if (s_wait_loop)
 				{
-					f.i32_const(0);
-					f.i32_load(Addr(intJitLastBranchTo()));
+					PushLastTarget();
 					f.local_get(m_j);
 					f.i32_ne();
 					f.if_();
 				}
+				// The usual places it returns or jumps to.
+				for (size_t i = m_followers.size(), n = 0; i-- > 0 && n < 2;)
+				{
+					Follower& w = m_followers[i];
+					if (w.used || !m_fc)
+						continue;
+					n++;
+					const auto state = std::tuple(m_pending, m_cyc_dirty, m_test_due, m_chk_set, m_lc, Regs());
+					f.local_get(m_j);
+					f.i32_const(static_cast<s32>(w.pc));
+					f.i32_eq();
+					f.if_();
+					EmitInlineEnd(w.pc, true, true, true);
+					f.if_unlikely();
+					EmitDueStay(w.pc);
+					f.end();
+					EmitGoOn(w, true);
+					f.end();
+					std::tie(m_pending, m_cyc_dirty, m_test_due, m_chk_set, m_lc, Regs()) = state;
+				}
 				EmitInlineEnd(kAnyPc);
 				f.if_unlikely();
-				CallVoid(FnIndex(&intJitBranchTest));
+				f.patch_func(f.return_call_patchable(), kFnDue);
 				f.end();
 				m_links.push_back({f.return_call_patchable(), kAnyPc});
 				if (!s_wait_loop)
 					return;
 				f.end();
+				m_lc = lc;
+				if (m_lc)
+					StoreLc();
+				f.local_get(m_j);
+				PushPending();
+				if (m_cyc_dirty)
+				{
+					f.local_get(m_cyc);
+					f.i32_add();
+				}
+				f.i32_const(static_cast<s32>(pc + 8));
+				f.i32_const(static_cast<s32>(code));
+				f.patch_func(f.return_call_patchable(), kFnRegSlow);
+				return;
 			}
 			if (target != kAnyPc && InlineEnds())
 			{
-				const bool near = target >= m_page && target < m_page + 4096;
-				EmitInlineEnd(target);
+				// In the hot module a block of another page can be gone on to as well: its own check covers its page's mapping.
+				Follower* const follows = Follows(target);
+				const bool direct = follows || (m_plan && m_plan->functions.contains(target));
+				const bool near = direct || (!m_plan && target >= m_page && target < m_page + 4096);
+				EmitInlineEnd(target, direct, false, follows != nullptr);
 				if (site >= 0)
 				{
+					// The site's wait (s_spin_wait) is counted down here; its end or an event is kFnSpin's.
+					const u32 wait = Addr(&s_spin_wait[site]);
 					f.local_tee(m_a);
+					f.i32_const(0);
+					f.i32_load(wait);
+					f.i32_eqz();
+					f.i32_or();
 					f.if_unlikely();
-					CallVoid(FnIndex(&intJitBranchTest));
+					if (direct)
+						EmitPc(target);
+					if (m_lc)
+						StoreLc();
+					f.i32_const(site);
+					f.local_get(m_a);
+					f.patch_func(f.return_call_patchable(), kFnSpin);
 					f.end();
-					EmitSpinTry(site, true);
-					if (near)
-						f.local_get(m_a);
+					f.i32_const(0);
+					f.i32_const(0);
+					f.i32_load(wait);
+					f.i32_const(1);
+					f.i32_sub();
+					f.i32_store(wait);
 				}
-				if (site < 0 || near)
+				else
 				{
 					f.if_unlikely();
-					if (site < 0)
-						CallVoid(FnIndex(&intJitBranchTest));
-					m_links.push_back({f.return_call_patchable(), kAnyPc});
+					if (follows)
+						EmitDueStay(target);
+					else
+					{
+						if (direct)
+							EmitPc(target);
+						f.patch_func(f.return_call_patchable(), kFnDue);
+					}
 					f.end();
 				}
-				m_links.push_back({f.return_call_patchable(), near ? target : kAnyPc});
+				if (follows)
+					EmitGoOn(*follows, true);
+				else
+					m_links.push_back({f.return_call_patchable(), near ? target : kAnyPc});
 				return;
 			}
+			if (m_lc) // these have them in memory
+				FlushCycles();
 			if (target != kAnyPc)
 				f.i32_const(static_cast<s32>(target));
 			else
@@ -4371,8 +5112,7 @@ namespace
 				f.call(kFnBranchDue);
 				return;
 			}
-			f.i32_const(0);
-			f.i64_load(Addr(&cpuRegs.cycle));
+			PushCycle();
 			f.i32_const(0);
 			f.i64_load(Addr(&cpuRegs.nextEventCycle));
 			f.i64_ge_s();
@@ -4398,25 +5138,16 @@ namespace
 			f.i32_const(0);
 			f.i32_const(static_cast<s32>(code));
 			f.i32_store(Addr(&cpuRegs.code));
-			FlushCyclesSlowPath();
+			const u32 pending = m_pending;
+			const bool dirty = m_cyc_dirty, lc = m_lc;
+			FlushCycles();
 			WritebackAll();
-			CallVoid(FnIndex(&intJitBranchTest));
-			CheckPc(resume);
-			// Still due (or due again): the next test must see it.
-			EmitDue();
-			f.if_unlikely();
-			m_links.push_back({f.return_call_patchable(), kAnyPc});
+			f.patch_func(f.return_call_patchable(), kFnDue);
 			f.end();
-			if (m_chk_ok)
-			{
-				f.i32_const(0);
-				f.local_set(m_chk);
-			}
-			InvalidateAll();
-			Reconcile(saved_regs);
-			f.end();
-			if (m_pending || m_cyc_dirty)
-				m_cyc_dirty = true;
+			m_pending = pending;
+			m_cyc_dirty = dirty;
+			m_lc = lc;
+			Regs() = saved_regs;
 			m_test_due = false;
 			m_chk_set = false;
 		}
@@ -4511,7 +5242,7 @@ namespace
 			// m_j), or kAnyPc for m_j's.
 			auto taken = [&](u32 target) {
 				const u32 saved_pending = m_pending;
-				const bool saved_dirty = m_cyc_dirty;
+				const bool saved_dirty = m_cyc_dirty, saved_lc = m_lc;
 				const RegState saved_regs = Regs();
 				const bool saved_test = m_test_due, saved_chk = m_chk_set;
 				if (LeanBranch(pc, target))
@@ -4519,6 +5250,7 @@ namespace
 					EmitLeanTaken(pc, target, target == btarget && SpinClassOf(d.kind) == SpinClass::Branch ? AddSpinSite(pc, btarget) : -1);
 					m_pending = saved_pending;
 					m_cyc_dirty = saved_dirty;
+					m_lc = saved_lc;
 					Regs() = saved_regs;
 					m_test_due = saved_test;
 					m_chk_set = saved_chk;
@@ -4534,6 +5266,7 @@ namespace
 				Leave(target, false);
 				m_pending = saved_pending;
 				m_cyc_dirty = saved_dirty;
+				m_lc = saved_lc;
 				Regs() = saved_regs;
 				m_test_due = saved_test;
 				m_chk_set = saved_chk;
@@ -4651,11 +5384,21 @@ namespace
 		Function& CompileLoop(u32 start, std::vector<u32>* next)
 		{
 			Function& f = m_fn;
+			m_next = next;
+			m_plan_factor = m_fc;
+			if (m_plan)
+			{
+				m_lcyc = f.local(ValType::I64);
+				m_lrem = f.local(ValType::I32);
+				m_llast = f.local(ValType::I32);
+			}
+			m_done.insert(start);
 			const u32 end = Scan(start);
 			const bool short_entry = EmitEntry(start, end);
 			if (!short_entry)
 				EmitEntryChecks(start, end);
-			RefreshFactor();
+			if (!short_entry) // CheckEntry() looks at the factor
+				RefreshFactor();
 			if (EEJit::g_stats && s_block_stats < kMaxBlockStats)
 			{
 				const u32 a = Addr(&s_block_stat_count[s_block_stats]);
@@ -4667,7 +5410,34 @@ namespace
 				f.i64_add();
 				f.i64_store(a);
 			}
+			if (short_entry)
+				EmitBlock(start);
+			else
+				EmitBody(start);
+			if (short_entry)
+			{
+				EmitEntryEnd();
+				if (s_warm_tier && !(EEJit::g_dbgmask & 0x20000000))
+					m_entry_desc->warm_turns = WarmTurns(f.body_size(), kBlockWarmOps, m_plan != nullptr);
+			}
+			f.i32_const(0);
+			return f;
+		}
 
+		// The block's instructions. Every path ends with a return or a tail call.
+		void EmitBody(u32 start)
+		{
+			Function& f = m_fn;
+			m_known = 1;
+			if (m_direct)
+			{
+				if (const auto it = m_plan->hops->index.find(start); it != m_plan->hops->index.end())
+				{
+					m_values = m_plan->hops->regs[it->second];
+					m_known = ~0u;
+				}
+			}
+			std::vector<u32>* const next = m_next;
 			u32 pc = start;
 			u32 count = 0;
 			for (;;)
@@ -4676,17 +5446,27 @@ namespace
 				{
 					if (pc < m_page + 4096)
 						next->push_back(pc);
+					if (Follower* const w = Follows(pc))
+					{
+						WritebackAll();
+						EmitGoOn(*w, false);
+						break;
+					}
 					ExitTo(pc);
 					break;
 				}
 				if (pc != start && Cut(pc))
 				{
 					next->push_back(pc);
-					FlushCycles();
 					WritebackAll();
-					f.i32_const(0);
-					f.i32_const(static_cast<s32>(pc));
-					f.i32_store(Addr(&cpuRegs.pc));
+					if (Follower* const w = Follows(pc))
+					{
+						EmitGoOn(*w, false);
+						break;
+					}
+					FlushCycles();
+					if (!m_plan || !m_plan->functions.contains(pc))
+						EmitPc(pc);
 					// Not Leave(), which looks at cpuBlockCycles for the dispatcher's straight-line test: what a page can add
 					// to it before the next taken branch or the next page is far below that test's 2^20.
 					if (s_link)
@@ -4731,12 +5511,14 @@ namespace
 					continue;
 				}
 				EmitInstruction(pc, code, d, false);
+				Track(code, d);
 				pc += 4;
+				if (m_direct && (code >> 25) == 0x21 && (code & 0x3f) <= 8) // TLBWI and the like may move the main RAM
+				{
+					ExitTo(pc);
+					break;
+				}
 			}
-			if (short_entry)
-				EmitEntryEnd(start);
-			f.i32_const(0);
-			return f;
 		}
 
 	public:
@@ -4756,14 +5538,28 @@ namespace
 		u32* m_checked; // the page generation this block's code was last compared at
 		std::unique_ptr<u32[]> m_cmp_desc; // CompareCode()'s descriptor, kept by the module (Group::cmp_descs)
 		std::unique_ptr<EntryDesc> m_entry_desc; // ... or CheckEntry()'s
-		const PageCuts& m_cuts;
-		u32 m_region_start = 0, m_region_words = 0; // the words its entry checks compare
-		bool m_tracked = false; // ... skipping the compare when the page was not written (CodeWrites.h)
+		std::vector<std::unique_ptr<EntryDesc>> m_follow_descs; // ... of the blocks that follow in this function
+		const PageCuts* m_cuts;
+		const HotPlan* m_plan; // the hot module's (HotVsync()), or null
+		bool m_direct = false; // its accesses to kDirect's regions need no table (EmitDirectAddress())
+		bool m_follows = false; // ... and the function goes on to the blocks that follow in it
+		std::function<bool(u32, CodePlace*)> m_place; // for blocks that follow
+		std::function<u32*()> m_new_checked;
+		std::unordered_set<u32> m_done; // the blocks in this function
+		std::vector<Follower> m_followers; // of the block being compiled
+		std::array<u32, 32> m_values = {}; // Track()
+		u32 m_known = 1;
+		u32 m_plan_factor = 0;
+		bool m_lc = false; // the cycles are in locals (StoreLc())
+		u32 m_lcyc = 0, m_lrem = 0, m_llast = 0;
+		std::vector<CodeRegion> m_regions; // the words the entry checks compare (tracked: only once the page was written)
+		std::vector<u32>* m_next = nullptr;
 
 	private:
 		Function m_fn;
 		WasmJit::RegCache m_regs;
 		u32 m_a, m_j, m_cyc, m_f;
+		u32 m_fc = 0; // the cycle factor compiled in, or 0: in m_f
 		u32 m_vloc[8] = {};
 		u32 m_t = 0;
 		u32 m_iloc[4] = {};
@@ -4847,8 +5643,40 @@ namespace
 		return JitHeat::CanCompile();
 	}
 
+	// The hot module (HotVsync()): its blocks' slots are a range of their own in the table, one of two in turn.
+	constexpr u32 kMaxHotBlocks = 16384;
+	int s_hot_base = 0; // of the two ranges, 0: none yet
+	u32 s_hot_bank = 0; // the range in use
+	std::vector<u32> s_hot_pcs; // the module's functions, in the order of their slots
+	std::unique_ptr<Group> s_hot;
+
+	bool IsHotSlot(int slot) { return s_hot_base && static_cast<u32>(slot - s_hot_base) < 2 * kMaxHotBlocks; }
+
+	// Drops the hot module; its blocks that no other module replaced are not compiled any more.
+	void ReleaseHot()
+	{
+		if (!s_hot)
+			return;
+		s_last_run = nullptr;
+		const int base = s_hot_base + s_hot_bank * kMaxHotBlocks;
+		for (size_t i = 0; i < s_hot_pcs.size(); i++)
+		{
+			int* const page = s_pages[s_hot_pcs[i] >> 12];
+			if (page && page[(s_hot_pcs[i] >> 2) & (kPageWords - 1)] == base + static_cast<int>(i))
+				page[(s_hot_pcs[i] >> 2) & (kPageWords - 1)] = 0;
+		}
+		wasmjit_clear_slots(base, s_hot_pcs.size());
+		wasmjit_release(s_hot->first.instance);
+		wasmjit_release(s_hot->first.module);
+		s_hot.reset();
+		s_hot_pcs.clear();
+		s_hot_blocks.clear();
+	}
+
 	void ReleaseSlot(int slot)
 	{
+		if (IsHotSlot(slot))
+			return; // with the module
 		auto it = s_slot_group.find(slot);
 		if (it == s_slot_group.end())
 			return;
@@ -4857,6 +5685,7 @@ namespace
 		wasmjit_remove_function(slot);
 		if (--g->live == 0)
 		{
+			s_last_run = nullptr;
 			wasmjit_release(g->first.instance);
 			wasmjit_release(g->first.module);
 			g->first = {};
@@ -4869,6 +5698,8 @@ namespace
 	// keep_heat: when the cache is full, so that only hot code is compiled again.
 	void FlushAll(bool keep_heat)
 	{
+		s_last_run = nullptr;
+		ReleaseHot();
 		for (int*& page : s_pages)
 		{
 			if (!page)
@@ -5168,6 +5999,217 @@ namespace
 		return f;
 	}
 
+	void EmitStoreLc(Function& f, u32 cycle, u32 rem, u32 last)
+	{
+		f.i32_const(0);
+		f.local_get(cycle);
+		f.i64_store(Addr(&cpuRegs.cycle));
+		f.i32_const(0);
+		f.local_get(rem);
+		f.i32_store(Addr(intJitBlockCycles()));
+		f.i32_const(0);
+		f.local_get(last);
+		f.i32_store(Addr(intJitLastBranchTo()));
+	}
+
+	// The shared ways out for a function with the cycles in locals: they write them, and on to the usual one.
+	Function EmitEntryFailCFunction() // (desc, cycles, block cycles, last target) -> i32
+	{
+		Function f(4);
+		EmitStoreLc(f, 1, 2, 3);
+		f.local_get(0);
+		f.patch_func(f.return_call_patchable(), kFnEntryFail);
+		return f;
+	}
+	Function EmitSideExitCFunction(u32 to) // (pc, block cycles, count or target, cycles, last target) -> i32
+	{
+		Function f(5);
+		EmitStoreLc(f, 3, 1, 4);
+		f.local_get(0);
+		f.i32_const(0);
+		f.local_get(2);
+		f.patch_func(f.return_call_patchable(), to);
+		return f;
+	}
+
+	// Where the guest address `a` is, for generated code that found it outside of the main RAM or not aligned: as an
+	// offset from the start of the main RAM, or -1 when the interpreter has to do the access. (a, alignment mask, bytes
+	// after the first one accessed) -> i32.
+	Function EmitHostFunction()
+	{
+		Function f(3);
+		const u32 v = f.local(ValType::I64);
+		f.block();
+		f.local_get(0);
+		f.local_get(1);
+		f.i32_and();
+		f.br_if(0);
+		f.local_get(0);
+		f.i32_const(VTLB_PAGE_MASK);
+		f.i32_and();
+		f.local_get(2);
+		f.i32_add();
+		f.i32_const(VTLB_PAGE_MASK);
+		f.i32_gt_u();
+		f.br_if(0);
+		f.local_get(0);
+		f.i32_const(12);
+		f.i32_shr_u();
+		f.i32_const(3);
+		f.i32_shl();
+		f.i64_load(static_cast<u32>(s_vmap_base));
+		f.local_get(0);
+		f.i64_extend_i32_u();
+		f.i64_add();
+		f.local_tee(v);
+		f.i64_const(0);
+		f.i64_lt_s();
+		f.br_if(0);
+		// All of the EE's memory is after its main RAM; anything before it would need a negative offset.
+		f.local_get(v);
+		f.i32_wrap_i64();
+		f.i32_const(static_cast<s32>(RamBase()));
+		f.i32_lt_u();
+		f.br_if(0);
+		f.local_get(v);
+		f.i32_wrap_i64();
+		f.i32_const(static_cast<s32>(RamBase()));
+		f.i32_sub();
+		f.return_();
+		f.end();
+		f.i32_const(-1);
+		return f;
+	}
+
+	// A block's check at its entry failed: CheckEntry(), and again from its start; 1 for the dispatcher when the block is
+	// out of date. The first times only to use up V8's tiering budget (kWarmTurns). (desc) -> i32.
+	Function EmitEntryFailFunction(u32 type_i_v, size_t* lookup)
+	{
+		Function f(1);
+		f.i32_const(0);
+		f.local_get(0);
+		f.i32_load(offsetof(EntryDesc, pc));
+		f.i32_store(Addr(&cpuRegs.pc));
+		f.local_get(0);
+		f.i32_load(offsetof(EntryDesc, warm_turns));
+		f.if_();
+		f.local_get(0);
+		f.local_get(0);
+		f.i32_load(offsetof(EntryDesc, warm_turns));
+		f.i32_const(1);
+		f.i32_sub();
+		f.i32_store(offsetof(EntryDesc, warm_turns));
+		f.else_();
+		f.local_get(0);
+		f.i32_const(static_cast<s32>(FnIndex(&CheckEntry)));
+		f.call_indirect(type_i_v, 0);
+		f.local_get(0);
+		f.i32_load(offsetof(EntryDesc, result));
+		f.if_();
+		f.i32_const(1);
+		f.return_();
+		f.end();
+		f.end();
+		*lookup = f.return_call_patchable();
+		return f;
+	}
+
+	// intJitBranchTest(), and on to the block at the PC. () -> i32.
+	Function EmitDueFunction(u32 type_v_v, size_t* lookup)
+	{
+		Function f(0);
+		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+		f.call_indirect(type_v_v, 0);
+		*lookup = f.return_call_patchable();
+		return f;
+	}
+
+	// intJitBranchTest() with the PC at `pc`: whether it left it there. An event changes no register of the EE's but the
+	// PC (an interrupt's handler is what runs next then), so a function goes on with those it has in locals.
+	// (pc, cycles, block cycles, last target) -> i32.
+	Function EmitDueStayFunction(u32 type_v_v)
+	{
+		Function f(4);
+		EmitStoreLc(f, 1, 2, 3);
+		f.i32_const(0);
+		f.local_get(0);
+		f.i32_store(Addr(&cpuRegs.pc));
+		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+		f.call_indirect(type_v_v, 0);
+		f.i32_const(0);
+		f.i32_load(Addr(&cpuRegs.pc));
+		f.local_get(0);
+		f.i32_eq();
+		return f;
+	}
+
+	// The end of JR or JALR after its delay slot, when it goes where the last branch went (maybe a wait loop):
+	// kFnLeanEndReg, or the generic branch end. (target, cycles, PC after the delay slot, its code) -> i32.
+	Function EmitRegSlowFunction(size_t* lookup)
+	{
+		Function f(4);
+		f.local_get(0);
+		f.local_get(1);
+		f.call(kFnLeanEndReg);
+		f.i32_const(2);
+		f.i32_eq();
+		f.if_();
+		f.i32_const(0);
+		f.local_get(2);
+		f.i32_store(Addr(&cpuRegs.pc));
+		f.i32_const(0);
+		f.local_get(3);
+		f.i32_store(Addr(&cpuRegs.code));
+		f.i32_const(0);
+		f.i32_const(1);
+		f.i32_store(Addr(&cpuRegs.branch));
+		f.i32_const(0);
+		f.i32_const(0);
+		f.i32_load(Addr(intJitBlockCycles()));
+		f.local_get(1);
+		f.i32_add();
+		f.i32_store(Addr(intJitBlockCycles()));
+		f.local_get(0);
+		f.call(kFnBranchEnd);
+		f.end();
+		*lookup = f.return_call_patchable();
+		return f;
+	}
+
+	// After the branch end of an idle loop's branch: the event test if one is due, then the site's wait or SpinTry().
+	// (site, due) -> i32.
+	Function EmitSpinFunction(u32 type_v_v, u32 type_i_v, size_t* lookup)
+	{
+		Function f(2);
+		const u32 wait = f.local(ValType::I32);
+		f.local_get(1);
+		f.if_();
+		f.i32_const(static_cast<s32>(FnIndex(&intJitBranchTest)));
+		f.call_indirect(type_v_v, 0);
+		f.end();
+		f.local_get(0);
+		f.i32_const(2);
+		f.i32_shl();
+		f.i32_const(static_cast<s32>(Addr(&s_spin_wait[0])));
+		f.i32_add();
+		f.local_tee(wait);
+		f.i32_load(0);
+		f.if_();
+		f.local_get(wait);
+		f.local_get(wait);
+		f.i32_load(0);
+		f.i32_const(1);
+		f.i32_sub();
+		f.i32_store(0);
+		f.else_();
+		f.local_get(0);
+		f.i32_const(static_cast<s32>(FnIndex(&SpinTry)));
+		f.call_indirect(type_i_v, 0);
+		f.end();
+		*lookup = f.return_call_patchable();
+		return f;
+	}
+
 	// SideExit() or SideExitSlot(), and on to the block at the new PC. (pc, cycles, count or target) -> i32.
 	Function EmitSideExitFunction(u32 type_iii_v, void (*fn)(u32, u32, u32), size_t* lookup)
 	{
@@ -5247,16 +6289,15 @@ namespace
 			u64 eligible[kPageWords / 64]; // not compiled and ran JitHeat::ee.neighbour times
 		};
 		std::vector<Page> pages;
+		std::unordered_map<u32, u32> index; // guest page: its place in `pages`
 		std::vector<u32> warm; // warm entries that may join, in s_warm's order
+		u32 factor = CycleFactor();
+		bool direct = s_direct;
 
 		const Page* Find(u32 pc) const
 		{
-			for (const Page& p : pages)
-			{
-				if (p.vpage == (pc & ~4095u))
-					return &p;
-			}
-			return nullptr;
+			const auto it = index.find(pc & ~4095u);
+			return it != index.end() ? &pages[it->second] : nullptr;
 		}
 	};
 
@@ -5285,11 +6326,12 @@ namespace
 		size_t warm_taken = 0;
 		u64 gen_ns = 0;
 		bool deferred = false;
+		std::vector<u32> turns; // the hot module: how often each block runs to be optimized (wasmjit_prewarm())
 	};
 
 	// Builds the module of entry, its neighbours in the same page and the warm entries of any page (JitHeat.h). From
 	// memory and the JIT's state (snap null, on the EE thread), or from a snapshot (on the code generation thread).
-	bool BuildGroup(u32 entry, const CodeSnapshot* snap, GroupBuild* out)
+	bool BuildGroup(u32 entry, const CodeSnapshot* snap, GroupBuild* out, const HotPlan* plan = nullptr)
 	{
 		Common::Timer timer;
 		const bool deferred = snap != nullptr;
@@ -5299,8 +6341,11 @@ namespace
 		const u32 t_v_i = m.type({}, {ValType::I32});
 		m.import_program_memory();
 		m.import_table("env", "table", 0);
+		if (plan)
+			m.import_global("env", "base", ValType::I32);
 
-		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(kMaxModuleBlocks);
+		std::unique_ptr<u32[]> checked = std::make_unique<u32[]>(plan ? plan->blocks : kMaxModuleBlocks);
+		size_t num_checked = 0;
 		std::vector<u32>& pcs = out->pcs;
 		std::unordered_map<u32, PageCuts> cuts; // by page
 		std::vector<std::unique_ptr<BlockCompiler>> blocks;
@@ -5308,6 +6353,11 @@ namespace
 		u32 first = entry; // the entry whose neighbours `work` holds
 		size_t warm_taken = 0;
 		const std::vector<u32>& warm = deferred ? snap->warm : s_warm;
+		std::unordered_map<u32, u32> index_of;
+		std::vector<std::pair<u32, bool>> roots;
+		if (plan)
+			roots = plan->roots;
+		size_t root_at = 0;
 		auto eligible = [&](u32 pc) {
 			if (!deferred)
 				return SlotRef(pc) == 0 && static_cast<u32>(HeatRef(pc)) >= JitHeat::ee.neighbour;
@@ -5317,6 +6367,16 @@ namespace
 		};
 		for (;;)
 		{
+			bool follows = false;
+			if (plan)
+			{
+				if (root_at == roots.size())
+					break;
+				first = roots[root_at].first;
+				follows = roots[root_at++].second;
+				work.assign(1, first);
+			}
+			else
 			// The entry's page first, then each warm entry with its own warm neighbours.
 			if (work.empty() || pcs.size() >= kMaxGroupBlocks)
 			{
@@ -5340,7 +6400,7 @@ namespace
 			}
 			const u32 pc = work.front();
 			work.erase(work.begin());
-			if (std::find(pcs.begin(), pcs.end(), pc) != pcs.end())
+			if (index_of.contains(pc))
 				continue;
 			if (pc != first && !eligible(pc))
 				continue;
@@ -5364,9 +6424,44 @@ namespace
 				raw = vmv.raw();
 			}
 			std::vector<u32> next;
-			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, page, host, host_addr, raw, &checked[pcs.size()], snap,
-				cuts.try_emplace(page, host, page).first->second));
-			blocks.back()->Run(pc, &next);
+			EEJIT_CHECK(num_checked < (plan ? plan->blocks : kMaxModuleBlocks));
+			blocks.push_back(std::make_unique<BlockCompiler>(t_v_v, t_i_v, page, host, host_addr, raw, &checked[num_checked++], snap,
+				cuts.try_emplace(page, host, page).first->second, deferred ? snap->factor : CycleFactor(),
+				plan));
+			BlockCompiler& bc = *blocks.back();
+			bc.m_direct = plan && snap->direct && !(EEJit::g_dbgmask & 0x40000000);
+			if (follows)
+			{
+				bc.m_follows = true;
+				bc.m_new_checked = [&] {
+					EEJIT_CHECK(num_checked < plan->blocks);
+					return &checked[num_checked++];
+				};
+				bc.m_place = [&](u32 to, CodePlace* place) {
+					const CodeSnapshot::Page* p = snap->Find(to);
+					if (!p || (to & 3))
+						return false;
+					*place = {p->vpage, p->words.get(), p->host, p->raw, &cuts.try_emplace(p->vpage, p->words.get(), p->vpage).first->second};
+					return true;
+				};
+			}
+			bc.Run(pc, &next);
+			if (follows)
+			{
+				// Blocks that it has no way to that a function can go on through: functions of their own.
+				for (const u32 done : bc.m_done)
+				{
+					const auto it = plan->follow.find(done);
+					if (it == plan->follow.end())
+						continue;
+					for (const u32 to : it->second)
+					{
+						if (!bc.m_done.contains(to))
+							roots.emplace_back(to, true);
+					}
+				}
+			}
+			index_of.emplace(pc, static_cast<u32>(pcs.size()));
 			pcs.push_back(pc);
 			for (u32 n : next)
 				work.push_back(n);
@@ -5379,26 +6474,21 @@ namespace
 		{
 			if (!deferred)
 				continue;
-			GroupBuild::Region r;
-			r.pc = bc->m_region_start;
-			r.words = bc->m_region_words;
-			r.host = bc->m_host_addr + ((r.pc - bc->m_page) >> 2);
-			const u32* from = bc->m_host + ((r.pc - bc->m_page) >> 2);
-			r.code.assign(from, from + r.words);
-			r.tracked = bc->m_tracked;
-			out->regions.push_back(std::move(r));
+			for (const CodeRegion& from : bc->m_regions)
+				out->regions.push_back({from.pc, from.words, from.host_addr, std::vector<u32>(from.from, from.from + from.words), from.tracked});
 		}
 		// Block i is function kFnFirstBlock + i; the next one returns 0 (links to blocks outside the module).
 		const u32 nblocks = static_cast<u32>(pcs.size());
-		// V8 inlines functions of up to 500 bytes into their callers, which made the blocks larger and slower: the two
-		// that blocks still call or go on to are made longer than that.
+		// V8 inlines functions of up to 500 bytes into their callers, which made the blocks larger and slower: those that
+		// blocks call or go on to are made longer than that. In a hot module it would also have the blocks optimized for
+		// what wasmjit_prewarm() has them call, and thrown away once they call something else.
 		const auto pad = [](Function f) {
 			f.return_();
 			for (u32 i = 0; i < 500; i++)
 				f.nop();
 			return f;
 		};
-		m.add_function(t_i_v, EmitBranchEndFunction(t_v_v, t_i_v));
+		m.add_function(t_i_v, pad(EmitBranchEndFunction(t_v_v, t_i_v)));
 		m.add_function(t_v_i, EmitBranchDueFunction());
 		const u32 t_ii_i = m.type({ValType::I32, ValType::I32}, {ValType::I32});
 		m.add_function(t_ii_i, EmitLeanEndFunction(t_v_v, false));
@@ -5410,8 +6500,25 @@ namespace
 			size_t at;
 			Function side = EmitSideExitFunction(t_iii_v, fn, &at);
 			side.patch_func(at, kFnFirstBlock + static_cast<u32>(pcs.size())); // the lookup
-			m.add_function(t_iii_i, side);
+			m.add_function(t_iii_i, pad(side));
 		}
+		const auto add = [&](u32 type, const auto& emit) {
+			size_t at;
+			Function fn = emit(&at);
+			fn.patch_func(at, kFnFirstBlock + static_cast<u32>(pcs.size()));
+			m.add_function(type, pad(fn));
+		};
+		add(m.type({ValType::I32}, {ValType::I32}), [&](size_t* at) { return EmitEntryFailFunction(t_i_v, at); });
+		add(t_v_i, [&](size_t* at) { return EmitDueFunction(t_v_v, at); });
+		add(m.type({ValType::I32, ValType::I32, ValType::I32, ValType::I32}, {ValType::I32}), [&](size_t* at) { return EmitRegSlowFunction(at); });
+		add(t_ii_i, [&](size_t* at) { return EmitSpinFunction(t_v_v, t_i_v, at); });
+		const u32 t_lc_i = m.type({ValType::I32, ValType::I64, ValType::I32, ValType::I32}, {ValType::I32});
+		const u32 t_side_c = m.type({ValType::I32, ValType::I32, ValType::I32, ValType::I64, ValType::I32}, {ValType::I32});
+		m.add_function(t_lc_i, pad(EmitDueStayFunction(t_v_v)));
+		m.add_function(t_lc_i, pad(EmitEntryFailCFunction()));
+		m.add_function(t_side_c, pad(EmitSideExitCFunction(kFnSideExit)));
+		m.add_function(t_side_c, pad(EmitSideExitCFunction(kFnSideExitSlot)));
+		m.add_function(t_iii_i, pad(EmitHostFunction()));
 		if (EEJit::g_stats)
 		{
 			m.name_function(kFnBranchEnd, "ee_branch_end");
@@ -5420,20 +6527,37 @@ namespace
 			m.name_function(kFnLeanEndReg, "ee_lean_end_reg");
 			m.name_function(kFnSideExit, "ee_side_exit");
 			m.name_function(kFnSideExitSlot, "ee_side_exit_slot");
+			m.name_function(kFnEntryFail, "ee_entry_fail");
+			m.name_function(kFnDue, "ee_due");
+			m.name_function(kFnRegSlow, "ee_reg_slow");
+			m.name_function(kFnSpin, "ee_spin");
+			m.name_function(kFnDueStay, "ee_due_stay");
+			m.name_function(kFnEntryFailC, "ee_entry_fail_c");
+			m.name_function(kFnSideExitC, "ee_side_exit_c");
+			m.name_function(kFnSideExitSlotC, "ee_side_exit_slot_c");
+			m.name_function(kFnHost, "ee_host");
 		}
 		for (u32 i = 0; i < nblocks; i++)
 		{
 			Function& fn = blocks[i]->Body();
 			for (const auto& [at, target] : blocks[i]->m_links)
 			{
-				const auto it = std::find(pcs.begin(), pcs.end(), target);
+				const auto it = index_of.find(target);
 				// kFnFirstBlock + nblocks (the lookup) when not found
-				fn.patch_func(at, kFnFirstBlock + static_cast<u32>(it - pcs.begin()));
+				fn.patch_func(at, kFnFirstBlock + (it != index_of.end() ? it->second : nblocks));
 			}
 			const u32 index = m.add_function(t_v_i, fn);
 			char name[16];
 			std::snprintf(name, sizeof(name), "b%u", i);
-			m.export_function(name, index);
+			if (plan)
+			{
+				EntryDesc* const desc = blocks[i]->m_entry_desc.get();
+				out->turns.push_back(desc ? desc->warm_turns : 0);
+				if (desc) // on the hot module's own thread instead
+					desc->warm_turns = 0;
+			}
+			else
+				m.export_function(name, index);
 			if (EEJit::g_stats)
 			{
 				std::snprintf(name, sizeof(name), "ee_%08x", pcs[i]);
@@ -5443,12 +6567,36 @@ namespace
 		const u32 lookup = m.add_function(t_v_i, pad(EmitLookup(t_v_i)));
 		if (EEJit::g_stats)
 			m.name_function(lookup, "ee_lookup");
-		m.export_function("lookup", lookup);
-		m.export_function("end", kFnLeanEndReg);
+		if (plan)
+		{
+			// The blocks go straight into the table, without a JS function for each.
+			m.table_segment(0, kFnFirstBlock, nblocks);
+			// For wasmjit_prewarm(): the function it calls in place of CheckEntry(), and one that runs a block `turns` times.
+			m.export_function("nop", m.add_function(t_i_v, Function(1)));
+			Function warm(2);
+			warm.loop();
+			warm.local_get(0);
+			warm.call_indirect(t_v_i, 0);
+			warm.drop();
+			warm.local_get(1);
+			warm.i32_const(1);
+			warm.i32_sub();
+			warm.local_tee(1);
+			warm.br_if(0);
+			warm.end();
+			m.export_function("warm", m.add_function(m.type({ValType::I32, ValType::I32}, {}), warm));
+		}
+		else
+		{
+			m.export_function("lookup", lookup);
+			m.export_function("end", kFnLeanEndReg);
+		}
 		for (const auto& bc : blocks)
 		{
 			out->cmp_descs.push_back(std::move(bc->m_cmp_desc));
 			out->entry_descs.push_back(std::move(bc->m_entry_desc));
+			for (auto& desc : bc->m_follow_descs)
+				out->entry_descs.push_back(std::move(desc));
 		}
 		blocks.clear();
 		out->bytes = m.finish();
@@ -5671,6 +6819,7 @@ namespace
 					p.eligible[w / 64] |= 1ull << (w % 64);
 			}
 		}
+		snap.index.emplace(p.vpage, static_cast<u32>(snap.pages.size()));
 		snap.pages.push_back(std::move(p));
 		return true;
 	}
@@ -5849,6 +6998,372 @@ namespace
 			SubmitAhead();
 	}
 
+	// ------------------------------------------------------------------------------------------------------------
+	// The hot module. Blocks are compiled as the game reaches them, 64 at most to a module, so a game that runs
+	// thousands of blocks a frame goes from one small module to the next all the time: through the lookup and V8's
+	// table, with an instance and a lookup of its own for each module, from one page of code to another. The CPU then
+	// waits for instructions more than it runs them. So, once a game has settled, the blocks that run are all built
+	// again as one module, in the order they run, that go on to each other directly.
+	//
+	// Nearly all code that is not in a loop or a shared function is reached from one place: a block that hardly ever runs
+	// after another one than A is put behind A in A's function (MakeHotPlan(), BlockCompiler::EmitBlock()), with what is
+	// in locals still there. No code is there twice that way. In WWE SmackDown vs. Raw 2011's fights that is two thirds of
+	// the 180,000 times a vsync that a block goes on to another.
+	//
+	// What runs, and after what, is sampled: during a few vsyncs, every block fails its entry's compare each time, which
+	// has CheckEntry() note it (NoteHop()). Building, compiling and optimizing the module takes seconds, on a thread of its own. V8
+	// shares the code of modules with the same bytes between threads, so that thread also runs each block's entry (on
+	// an empty memory: wasmjit_prewarm()) until V8 has optimized it, and the EE thread gets it that way.
+	struct HotJob
+	{
+		Hops hops;
+		u64 generation = 0;
+		CodeSnapshot snap;
+		GroupBuild build;
+		int module = 0; // on the job's thread: keeps the code alive until it is installed
+	};
+
+	constexpr u32 kHotMinBlocks = 1500; // that ran in a vsync and are not in the module: with fewer, the caches hold them
+	// While it is sampled, the game takes more than twice as long: an eighth of a vsync at a time, each eighth thrice.
+	constexpr u32 kHotSlices = 8, kHotSamples = 3 * kHotSlices, kHotSampleEvery = 4; // vsyncs between two
+	constexpr u32 kHotMaxFollow = 40, kHotMaxWords = 900; // blocks and instructions in one function
+	constexpr u32 kHotCheckEvery = 240, kHotMaxWait = 2400; // vsyncs between two looks at what runs
+
+	std::mutex s_hot_mutex;
+	std::condition_variable s_hot_cv;
+	HotJob* s_hot_in = nullptr; // for the thread (under s_hot_mutex)
+	bool s_hot_drop = false; // ... the last job is over: it may let its module go
+	std::atomic<bool> s_hot_ready{false};
+	std::unique_ptr<HotJob> s_hot_job;
+	bool s_hot_thread = false;
+	enum class HotPhase { Wait, Probe, Sample, Build, Install };
+	HotPhase s_hot_phase = HotPhase::Wait;
+	u32 s_hot_wait = kHotCheckEvery, s_hot_interval = kHotCheckEvery, s_hot_samples = 0;
+	u64 s_hot_vsync = 0, s_hot_vsync_cycles = 0; // when the last vsync was, and how long it took
+	int s_hot_new = 0; // the new module, compiled a vsync before it is put to use
+	u64 s_hot_modules = 0, s_hot_failed = 0;
+	double s_hot_install_ms = 0;
+
+	// Which blocks become functions, and which follow others in theirs: a block that others hardly ever go on to than
+	// one goes after that one. Nearly all code that is not in a loop or a shared function is like that.
+	HotPlan MakeHotPlan(const Hops& hops)
+	{
+		HotPlan plan;
+		struct Edge
+		{
+			u32 from, to, runs;
+		};
+		std::vector<Edge> edges;
+		std::unordered_map<u32, u32> runs, root, blocks, words, follows;
+		for (const auto& [key, n] : hops.count)
+		{
+			edges.push_back({static_cast<u32>(key >> 32), static_cast<u32>(key), n});
+			runs[edges.back().to] += n;
+		}
+		std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
+			return std::tuple(b.runs, a.from, a.to) < std::tuple(a.runs, b.from, b.to);
+		});
+		for (size_t i = 0; i < hops.order.size(); i++)
+		{
+			const u32 pc = hops.order[i];
+			root[pc] = pc;
+			blocks[pc] = 1;
+			words[pc] = hops.words[i];
+		}
+		const auto find = [&](u32 pc) {
+			while (root[pc] != pc)
+				pc = root[pc] = root[root[pc]];
+			return pc;
+		};
+		for (const Edge& e : edges)
+		{
+			if (e.from == e.to || follows.contains(e.to) || !root.contains(e.from) || !root.contains(e.to) || e.runs * 10ull < runs[e.to] * 9ull)
+				continue;
+			const u32 a = find(e.from), b = find(e.to);
+			if (a == b || blocks[a] + blocks[b] > kHotMaxFollow || words[a] + words[b] > kHotMaxWords)
+				continue;
+			root[b] = a;
+			blocks[a] += blocks[b];
+			words[a] += words[b];
+			follows.emplace(e.to, e.runs);
+			plan.follow[e.from].push_back(e.to);
+		}
+		std::vector<std::pair<u32, bool>> alone;
+		for (const u32 pc : hops.order)
+		{
+			const auto it = follows.find(pc);
+			if (it == follows.end())
+				plan.roots.emplace_back(pc, true);
+			else if (runs[pc] - it->second >= kHotSamples / kHotSlices) // entered from elsewhere too
+				alone.emplace_back(pc, false);
+		}
+		plan.roots.insert(plan.roots.end(), alone.begin(), alone.end());
+		if (plan.roots.size() > kMaxHotBlocks)
+			plan.roots.resize(kMaxHotBlocks);
+		for (const auto& [pc, with] : plan.roots)
+			plan.functions.insert(pc);
+		plan.blocks = hops.order.size() + alone.size();
+		plan.hops = &hops;
+		return plan;
+	}
+
+	void HotThread()
+	{
+		Threading::SetNameOfCurrentThread("EE JIT hot");
+		int module = 0;
+		for (;;)
+		{
+			HotJob* job;
+			{
+				std::unique_lock lock(s_hot_mutex);
+				s_hot_cv.wait(lock, [] { return s_hot_in || s_hot_drop; });
+				if (module)
+					wasmjit_release(module);
+				module = 0;
+				s_hot_drop = false;
+				job = std::exchange(s_hot_in, nullptr);
+			}
+			if (!job)
+				continue;
+			const HotPlan plan = MakeHotPlan(job->hops);
+			if (!plan.roots.empty() && BuildGroup(plan.roots[0].first, &job->snap, &job->build, &plan))
+			{
+				const GroupBuild& b = job->build;
+				module = wasmjit_prewarm(b.bytes.data(), b.bytes.size(), b.turns.data(), b.turns.size(),
+					FnIndex(&CheckEntry), Addr(&CodeWrites::g_gen[0]), std::size(CodeWrites::g_gen), EEJit::g_hot_module == 2 ? 1 : 100);
+			}
+			job->module = module;
+			s_hot_ready.store(true, std::memory_order_release);
+		}
+	}
+
+	void StartSample()
+	{
+		const auto mark = [](const Group& g) {
+			for (const auto& desc : g.entry_descs)
+			{
+				if (desc)
+					*desc->checked = kNeverChecked;
+			}
+		};
+		for (const auto& g : s_groups)
+			mark(*g);
+		if (s_hot)
+			mark(*s_hot);
+		s_last_run = nullptr;
+		s_sample++;
+		s_sampling = true;
+	}
+
+	void EndSample()
+	{
+		s_sampling = false;
+		s_last_run = nullptr;
+		const auto flush = [](const Group& g) {
+			for (const auto& desc : g.entry_descs)
+			{
+				if (desc)
+					FlushHop(desc.get());
+			}
+		};
+		for (const auto& g : s_groups)
+			flush(*g);
+		if (s_hot)
+			flush(*s_hot);
+	}
+
+	// The engine's part: finds the code of the job's thread, but reads all of the module for that.
+	bool CompileHot(const HotJob& job)
+	{
+		const GroupBuild& build = job.build;
+		if (job.generation != s_generation || job.module <= 0 || build.pcs.empty() || build.pcs.size() > kMaxHotBlocks)
+			return false;
+		s_hot_new = wasmjit_compile(build.bytes.data(), build.bytes.size());
+		return s_hot_new > 0;
+	}
+
+	bool InstallHot(HotJob& job)
+	{
+		Common::Timer timer;
+		GroupBuild& build = job.build;
+		const u32 n = static_cast<u32>(build.pcs.size());
+		const int module = std::exchange(s_hot_new, 0);
+		if (job.generation != s_generation)
+		{
+			wasmjit_release(module);
+			return false;
+		}
+		if (!s_hot_base)
+			s_hot_base = wasmjit_reserve_slots(2 * kMaxHotBlocks);
+		if (!s_hot_base)
+		{
+			wasmjit_release(module);
+			return false;
+		}
+		const u32 bank = s_hot_bank ^ 1;
+		const int base = s_hot_base + bank * kMaxHotBlocks;
+		const int instance = wasmjit_instantiate_at(module, base);
+		if (instance <= 0)
+		{
+			wasmjit_release(module);
+			return false;
+		}
+		// Each block compares its code on its first run (kNeverChecked).
+		for (const GroupBuild::Region& r : build.regions)
+		{
+			if (r.tracked)
+				CodeWrites::AddCodePage(static_cast<u32>(reinterpret_cast<uptr>(r.host)) >> 12);
+		}
+		auto g = std::make_unique<Group>();
+		g->checked = std::move(build.checked);
+		g->cmp_descs = std::move(build.cmp_descs);
+		g->entry_descs = std::move(build.entry_descs);
+		g->first.module = module;
+		g->first.instance = instance;
+		for (u32 i = 0; i < n; i++)
+		{
+			int& ref = SlotRef(build.pcs[i]);
+			if (ref)
+				ReleaseSlot(ref);
+			ref = base + static_cast<int>(i);
+		}
+		ReleaseHot(); // the one before: what is left of it did not run
+		// Blocks of small modules go on to each other directly, and would to the copies there.
+		const std::unordered_set<u32> functions(build.pcs.begin(), build.pcs.end());
+		for (const auto& small : s_groups)
+		{
+			for (const auto& desc : small->entry_descs)
+			{
+				if (desc && functions.contains(desc->pc))
+				{
+					desc->moved = true;
+					*desc->checked = kNeverChecked;
+				}
+			}
+		}
+		s_hot = std::move(g);
+		for (const auto& desc : s_hot->entry_descs)
+		{
+			if (desc)
+				s_hot_blocks.insert(desc->pc);
+		}
+		s_hot_pcs = std::move(build.pcs);
+		s_hot_bank = bank;
+		s_wasm_bytes += build.bytes.size();
+		s_hot_modules++;
+		s_hot_install_ms = timer.GetTimeMilliseconds();
+		Console.WriteLn("EE JIT: a module of the %zu blocks that run, in %u functions (%zu KB, built in %.0f ms), installed in %.1f ms", s_hot_blocks.size(), n,
+			build.bytes.size() / 1024, build.gen_ns / 1e6, s_hot_install_ms);
+		return true;
+	}
+
+	// Once a vsync, at the dispatcher.
+	void HotVsync()
+	{
+		if (!EEJit::g_hot_module || !s_warm_tier || !s_link || EEJit::g_stats || !EEJit::g_background)
+			return;
+		const bool test = EEJit::g_hot_module == 2; // early, often and at a fixed vsync
+		s_hot_vsync_cycles = std::min<u64>(cpuRegs.cycle - s_hot_vsync, PS2CLK / 50);
+		s_hot_vsync = cpuRegs.cycle;
+		if (test && s_hot_phase == HotPhase::Wait)
+			s_hot_wait = std::min(s_hot_wait, 5u);
+		if (s_hot_phase == HotPhase::Build)
+		{
+			while (test && !s_hot_ready.load(std::memory_order_acquire))
+				Threading::Sleep(1);
+			if (!s_hot_ready.load(std::memory_order_acquire))
+				return;
+			s_hot_ready.store(false, std::memory_order_relaxed);
+			s_hot_phase = HotPhase::Install;
+			if (CompileHot(*s_hot_job))
+				return; // the rest a vsync later
+			s_hot_new = 0;
+		}
+		if (s_hot_phase == HotPhase::Install)
+		{
+			if (!s_hot_new || !InstallHot(*s_hot_job))
+				s_hot_failed++;
+			s_hot_job.reset();
+			{
+				std::lock_guard lock(s_hot_mutex);
+				s_hot_drop = true;
+			}
+			s_hot_cv.notify_one();
+			// Again when the game runs other code by then, less and less often.
+			s_hot_phase = HotPhase::Wait;
+			s_hot_wait = s_hot_interval;
+			s_hot_interval = std::min(s_hot_interval * 2, kHotMaxWait);
+			return;
+		}
+		if (s_hot_phase == HotPhase::Wait)
+		{
+			if (s_hot_wait > 0 && --s_hot_wait > 0)
+				return;
+			if (!test && PerformanceMetrics::GetCPUThreadUsage() <= 60.0) // fast enough as it is
+			{
+				s_hot_wait = kHotCheckEvery / 4;
+				return;
+			}
+			s_hot_phase = HotPhase::Probe;
+			for (const auto& g : s_groups)
+			{
+				for (const auto& desc : g->entry_descs)
+				{
+					if (desc)
+						*desc->checked = kNeverChecked;
+				}
+			}
+			s_outside = 0;
+			s_probing = true;
+			return;
+		}
+		if (s_hot_phase == HotPhase::Probe)
+		{
+			s_probing = false;
+			const bool worth = test || (s_outside >= std::max<size_t>(kHotMinBlocks, s_hot_blocks.size() / 5));
+			s_hops = {};
+			s_hot_samples = 0;
+			s_hot_phase = worth ? HotPhase::Sample : HotPhase::Wait;
+			s_hot_wait = worth ? 1 : kHotCheckEvery;
+			if (!worth)
+				s_hot_interval = std::max(s_hot_interval / 2, kHotCheckEvery);
+			return;
+		}
+		if (s_hot_samples < kHotSamples)
+		{
+			// A savestate or a reset may have set the cycle counter back.
+			if (EEJit::g_sample_at != ~0ull && EEJit::g_sample_at > cpuRegs.cycle + 2 * s_hot_vsync_cycles)
+			{
+				if (s_sampling)
+					EndSample();
+				EEJit::g_sample_at = ~0ull;
+			}
+			// The next eighth of this vsync, if the last one is done (Sample()).
+			if (EEJit::g_sample_at != ~0ull || (s_hot_wait > 0 && --s_hot_wait > 0))
+				return;
+			s_hot_wait = test ? 1 : kHotSampleEvery;
+			EEJit::g_sample_at = cpuRegs.cycle + s_hot_vsync_cycles * (s_hot_samples % kHotSlices) / kHotSlices;
+			return;
+		}
+		auto job = std::make_unique<HotJob>();
+		job->generation = s_generation;
+		job->hops = std::exchange(s_hops, {});
+		for (const u32 pc : job->hops.order)
+			SnapPage(job->snap, pc);
+		if (!s_hot_thread)
+		{
+			std::thread(HotThread).detach();
+			s_hot_thread = true;
+		}
+		s_hot_job = std::move(job);
+		{
+			std::lock_guard lock(s_hot_mutex);
+			s_hot_in = s_hot_job.get();
+		}
+		s_hot_cv.notify_one();
+		s_hot_phase = HotPhase::Build;
+	}
+
 	u64 s_trace_step = 0, s_trace_hash = 0xcbf29ce484222325ull;
 
 	void HashWords(u64& h, const void* p, size_t n)
@@ -5864,8 +7379,40 @@ namespace
 	}
 } // namespace
 
+void EEJit::Sample()
+{
+	if (s_sampling)
+	{
+		EndSample();
+		s_hot_samples++;
+		g_sample_at = ~0ull;
+		return;
+	}
+	StartSample();
+	g_sample_at = cpuRegs.cycle + s_hot_vsync_cycles / kHotSlices;
+}
+
+void EEJit::NoteConfig()
+{
+	CodeWrites::NoteCodePages();
+}
+
 void EEJit::NoteMapping(u32 vpage)
 {
+	const auto direct = [](u32 a) {
+		for (const DirectRegion& d : kDirect)
+		{
+			if (a - d.base < d.size)
+				return true;
+		}
+		return false;
+	};
+	if (!s_remapped && direct(vpage << VTLB_PAGE_BITS))
+	{
+		// Every block returns to the dispatcher (CheckEntry()), which looks (CheckDirectRegions()).
+		s_remapped = true;
+		CodeWrites::NoteCodePages();
+	}
 	if (!s_pages[vpage])
 		return;
 	const VTLBVirtual old = vtlbdata.vmap[vpage];
@@ -5883,6 +7430,20 @@ static void CheckSpeedhacks()
 		return;
 	s_cycle_rate = EmuConfig.Speedhacks.EECycleRate;
 	s_wait_loop = EmuConfig.Speedhacks.WaitLoop;
+	FlushAll(true);
+}
+
+// Whether kDirect's regions still are (or now are) what they say. If not, drops the blocks that relied on it.
+static void CheckDirectRegions()
+{
+	s_remapped = false;
+	const bool was = s_direct;
+	s_direct = true;
+	for (u32 i = 0; i < kNumRegions && s_direct; i++)
+		s_direct = IsDirectRegion(i);
+	if (!was || s_direct)
+		return;
+	Console.WriteLn("EE JIT: the game moved its main memory; every access goes through the page table now");
 	FlushAll(true);
 }
 
@@ -5922,6 +7483,8 @@ void EEJit::Execute()
 	s_warm_tier = v8;
 
 	CheckSpeedhacks();
+	if (s_remapped)
+		CheckDirectRegions();
 	s_running = true;
 	u32* const block_cycles = intJitBlockCycles();
 	// Whether the PC was reached by a jump, a taken branch or an exception, or by leaving compiled code: the
@@ -5933,6 +7496,7 @@ void EEJit::Execute()
 		{
 			CheckSpeedhacks();
 			CodeListVsync();
+			HotVsync();
 		}
 		if (s_job_busy) [[unlikely]]
 			PollGroup();
@@ -5953,6 +7517,11 @@ void EEJit::Execute()
 			// start: the dispatcher then calls it again through the cache and drops it below.
 			if (cpuRegs.pc != pc)
 				continue;
+			if (s_remapped) [[unlikely]]
+			{
+				CheckDirectRegions();
+				continue;
+			}
 			s_invalidations++;
 			ReleaseSlot(slot);
 			page[(pc >> 2) & (kPageWords - 1)] = 0;
@@ -6075,6 +7644,9 @@ void EEJit::PrintStats()
 						"%.1f ms copying for them",
 			static_cast<unsigned long long>(s_bg_jobs), static_cast<unsigned long long>(s_bg_installed),
 			static_cast<unsigned long long>(s_bg_dropped), static_cast<unsigned long long>(s_bg_stale), s_bg_snapshot_ns / 1e6);
+	if (s_hot_modules || s_hot_failed)
+		Console.WriteLn("EE JIT: hot modules: %llu installed, %llu not", static_cast<unsigned long long>(s_hot_modules),
+			static_cast<unsigned long long>(s_hot_failed));
 	if (!s_list.empty() || s_ahead_compiles)
 		Console.WriteLn("EE JIT: code list of %zu blocks: %llu modules compiled ahead in %.1f ms; log of %u blocks",
 			s_list.size(), static_cast<unsigned long long>(s_ahead_compiles),

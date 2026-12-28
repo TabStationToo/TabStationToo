@@ -430,6 +430,8 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 			CodeWrites::g_guard = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-bg" && has_value)
 			EEJit::g_background = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+		else if (arg == "-eejit-one" && has_value)
+			EEJit::g_hot_module = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-ahead" && has_value)
 		{
 			const int ahead = StringUtil::FromChars<int>(argv[++i]).value_or(1);
@@ -490,7 +492,7 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "         [-wav FILE.wav [-wav-realtime [-wav-period FRAMES]]]\n"
 								 "         [-set Section/Key=Value]... [-disc-check [LSN,LSN,...]] [disc image]\n"
 								 "         [-eejit 0|1] [-eejit-link 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
-								 "         [-code-guard 0|1] [-keep-up] [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
+								 "         [-code-guard 0|1] [-keep-up] [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-one 0|1|2] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
 								 "         [-eejit-hot N[,M[,B]]] [-iopjit-hot N[,M[,B]]] [-jit-budget US] [-jit-compile-stats VSYNCS]\n",
 				argv[0]);
 			std::fprintf(stderr, "  -eejit 0 runs the EE interpreter instead of the EE JIT, -iopjit 0 the IOP interpreter instead of the IOP JIT;\n"

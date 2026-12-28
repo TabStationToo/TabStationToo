@@ -47,6 +47,8 @@ namespace EEJit
 
 	// Before the vtlb entry of a guest page changes (vtlb.cpp): the blocks compiled from the page check it again.
 	void NoteMapping(u32 vpage);
+	// COP0's Config changed the cycles of every instruction (COP0.cpp): all blocks check what they were compiled for.
+	void NoteConfig();
 
 	// Code lists (EEJit.cpp, "Code lists"): the JIT logs each block it compiles (its PC and a hash of its first
 	// words); a list from an earlier run of the same game, handed back, makes those blocks compile the first time
@@ -57,6 +59,12 @@ namespace EEJit
 	// Modules are built on a thread of their own and installed when ready, the EE thread interpreting meanwhile
 	// (EEJit.cpp, CompileJob); -eejit-bg 0 builds them on the EE thread, as the dispatcher reaches them.
 	extern bool g_background;
+	// Once a game has settled, the blocks it runs are built again as one module (EEJit.cpp, HotVsync()); -eejit-one 0: not;
+	// 2: a test mode, again and again from the start.
+	extern int g_hot_module;
+	// At an event test (intJitBranchTest()) from this cycle on, Sample() starts or ends the next look at what runs.
+	extern u64 g_sample_at;
+	void Sample();
 	constexpr u32 kCodeListCapacity = 32768;
 	constexpr u32 kCodeListVersion = 1;
 	// The log and the slot a list is handed over in share this layout with the page (pcsx2web_ee_code_log(),

@@ -3,6 +3,9 @@
 
 #include "Common.h"
 #include "COP0.h"
+#ifdef ARCH_WASM
+#include "wasm/EEJit.h"
+#endif
 
 // Updates the CPU's mode of operation (either, Kernel, Supervisor, or User modes).
 // Currently the different modes are not implemented.
@@ -29,9 +32,16 @@ void WriteCP0Status(u32 value)
 
 void WriteCP0Config(u32 value)
 {
+#ifdef ARCH_WASM
+	const bool cycles_change = (cpuRegs.CP0.n.Config ^ value) & (1u << 18); // see execI()
+#endif
 	// Protect the read-only ICacheSize (IC) and DataCacheSize (DC) bits
 	cpuRegs.CP0.n.Config = value & ~0xFC0;
 	cpuRegs.CP0.n.Config |= 0x440;
+#ifdef ARCH_WASM
+	if (cycles_change)
+		EEJit::NoteConfig();
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////

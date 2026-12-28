@@ -11,6 +11,7 @@
 addToLibrary({
 	$WasmJit: {
 		objs: new Map(),
+		emptyMemory: null, // wasmjit_prewarm()
 		next: 1,
 		put(o) {
 			const id = WasmJit.next++;
@@ -73,6 +74,81 @@ addToLibrary({
 			if (e instanceof RangeError)
 				return -1;
 			err(`wasmjit_instantiate: ${e}`);
+			return 0;
+		}
+	},
+
+	// The same, for a module that puts its functions in the table itself, from index `base` on (env.base, a global).
+	wasmjit_instantiate_at__deps: ['$WasmJit', '$wasmMemory', '$wasmTable'],
+	wasmjit_instantiate_at: (mod, base) => {
+		try {
+			const imports = { env: { mem: wasmMemory, table: wasmTable, base: new WebAssembly.Global({ value: 'i32' }, base) } };
+			return WasmJit.put(new WebAssembly.Instance(WasmJit.get(mod), imports));
+		} catch (e) {
+			err(`wasmjit_instantiate_at: ${e}`);
+			return 0;
+		}
+	},
+
+	// `count` slots in a row at the end of this thread's function table: the first one, or 0.
+	wasmjit_reserve_slots__deps: ['$wasmTable'],
+	wasmjit_reserve_slots: (count) => {
+		try {
+			return wasmTable.grow(count);
+		} catch (e) {
+			err(`wasmjit_reserve_slots: ${e}`);
+			return 0;
+		}
+	},
+	wasmjit_clear_slots__deps: ['$wasmTable'],
+	wasmjit_clear_slots: (base, count) => {
+		for (let i = 0; i < count; i++)
+			wasmTable.set(base + i, null);
+	},
+
+	// Compiles a hot module (EEJit.cpp, HotVsync()) and has V8 optimize its `count` blocks, turns[i] runs for block i,
+	// for the thread that compiles the same bytes later: engines share the code of equal modules between the threads of
+	// a page. The blocks run on a memory of their own, empty but for a table of ones: every block then fails its entry's
+	// compare and leaves for the function at `nopSlot` of the table, which does nothing here. Waits until the blocks
+	// have become no faster for a while, which is when V8's threads are done. Returns the module's handle (while it
+	// lives, so does its code), or 0.
+	wasmjit_prewarm__deps: ['$WasmJit', '$HEAPU8', '$HEAPU32', '$wasmMemory'],
+	wasmjit_prewarm: (ptr, len, turns, count, nopSlot, ones, onesWords, pause) => {
+		try {
+			const mod = new WebAssembly.Module(HEAPU8.slice(ptr, ptr + len));
+			// One for all the modules: only the pages the blocks touch take up memory.
+			const pages = wasmMemory.buffer.byteLength / 65536;
+			const mem = WasmJit.emptyMemory ??= new WebAssembly.Memory({ initial: pages, maximum: 65536, shared: true });
+			const have = mem.buffer.byteLength / 65536;
+			if (have < pages)
+				mem.grow(pages - have);
+			new Uint32Array(mem.buffer, ones, onesWords).fill(1);
+			const base = nopSlot + 1;
+			const table = new WebAssembly.Table({ element: 'anyfunc', initial: base + count });
+			const { warm, nop } = new WebAssembly.Instance(mod, { env: { mem, table, base: new WebAssembly.Global({ value: 'i32' }, base) } }).exports;
+			table.set(nopSlot, nop);
+			const nap = new Int32Array(new SharedArrayBuffer(4));
+			for (let i = 0; i < count; i++) {
+				const n = HEAPU32[(turns >>> 2) + i];
+				if (n)
+					warm(base + i, n);
+				// In small lots: optimizing them all at once slows the game down, whose threads share the CPU's caches.
+				if ((i & 63) == 63)
+					Atomics.wait(nap, 0, 0, pause);
+			}
+			let best = Infinity;
+			for (let same = 0, tries = 0; same < 5 && tries < 24; tries++) {
+				Atomics.wait(nap, 0, 0, 250);
+				const t = performance.now();
+				for (let i = 0; i < count; i++)
+					warm(base + i, 20);
+				const ms = performance.now() - t;
+				same = ms < best * 0.95 ? 0 : same + 1;
+				best = Math.min(best, ms);
+			}
+			return WasmJit.put(mod);
+		} catch (e) {
+			err(`wasmjit_prewarm(${len} bytes): ${e}`);
 			return 0;
 		}
 	},

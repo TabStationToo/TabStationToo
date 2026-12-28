@@ -42,6 +42,8 @@ namespace CodeWrites
 	u32 Current(u32 page);
 	// Records that a JIT compiled code from this host page (for CheckPages()).
 	void AddCodePage(u32 page);
+	// Makes every JIT's blocks check their code again.
+	void NoteCodePages();
 	// Every vsync, on the EE thread, for up to 128 pages that hold code, in turn: a page that had no tracked write since
 	// its copy was taken must still equal it. One that does not, or that was written, is copied again and gets a new
 	// generation, so its blocks compare their code.
@@ -111,14 +113,15 @@ namespace CodeWrites
 	}
 
 	// After a generated store of at most its alignment: zeroes the generation of the host address on the stack.
+	// With `base` (at a page's start), of the address `base` bytes after it.
 	template <typename F>
-	void EmitNoteWrite(F& f)
+	void EmitNoteWrite(F& f, u32 base = 0)
 	{
 		f.i32_const(12);
 		f.i32_shr_u();
 		f.i32_const(2);
 		f.i32_shl();
 		f.i32_const(0);
-		f.i32_store(static_cast<u32>(reinterpret_cast<uptr>(&g_gen[0])));
+		f.i32_store(static_cast<u32>(reinterpret_cast<uptr>(&g_gen[base >> 12])));
 	}
 } // namespace CodeWrites
