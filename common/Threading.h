@@ -289,5 +289,16 @@ namespace Threading
 				;
 			return counter > 0;
 		}
+
+#ifdef __EMSCRIPTEN__
+		// Every Post() so far at once: how many.
+		int32_t TryWaitAll()
+		{
+			int32_t counter = m_counter.load(std::memory_order_relaxed);
+			while (counter > 0 && !m_counter.compare_exchange_weak(counter, 0, std::memory_order_acquire, std::memory_order_relaxed))
+				;
+			return counter > 0 ? counter : 0;
+		}
+#endif
 	};
 } // namespace Threading

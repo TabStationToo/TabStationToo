@@ -20,13 +20,16 @@
 
 #ifdef ARCH_WASM
 #include "wasm/CodeWrites.h"
+
+#include <emscripten/threading.h>
 #endif
 
 #ifdef __EMSCRIPTEN__
 // How long MTGS spins for a VU1 program's XGKICK before it sleeps (see Command::MTVUGSPacket).
-static constexpr int XGKICK_SPIN_MIN = 256;
-static constexpr int XGKICK_SPIN_MAX = 32768;
-static int s_xgkick_spins = XGKICK_SPIN_MAX;
+static constexpr int XGKICK_SPINS = 256;
+static constexpr int XGKICK_NAPS = 40;
+static constexpr double XGKICK_NAP_MS = 0.05;
+static int s_xgkicks = 0; // programs that are done and whose packets were not taken yet
 #endif
 
 // Uncomment this to enable profiling of the GS RingBufferCopy function.
@@ -496,28 +499,40 @@ void MTGS::MainLoop()
 				case Command::MTVUGSPacket:
 				{
 					MTVU_LOG("MTGS - Waiting on semaXGkick!");
+#ifdef __EMSCRIPTEN__
+					// Thousands of VU1 programs a frame, each done within microseconds. All that are done are taken at once
+					// (s_xgkicks), as the VU thread writes to the counter each time. When there is none, this thread looks again
+					// now and then instead of having itself woken, which costs the VU thread a call to JS (Atomics.notify), or
+					// of spinning, which costs a laptop the power that the EE thread needs for its clock.
+					if (!s_xgkicks && !(s_xgkicks = vu1Thread.semaXGkick.TryWaitAll()))
+					{
+						mtvu_lock.unlock();
+						Threading::ScopedWaitTimer timer;
+						for (int spins = XGKICK_SPINS; spins > 0 && !s_xgkicks; spins--)
+							s_xgkicks = vu1Thread.semaXGkick.TryWaitAll();
+						for (int naps = XGKICK_NAPS; naps > 0 && !s_xgkicks; naps--)
+						{
+							static std::atomic<u32> nobody{0};
+							emscripten_futex_wait(&nobody, 0, XGKICK_NAP_MS);
+							s_xgkicks = vu1Thread.semaXGkick.TryWaitAll();
+						}
+						if (!s_xgkicks)
+						{
+							vu1Thread.semaXGkick.Wait();
+							s_xgkicks = 1;
+						}
+						mtvu_lock.lock();
+					}
+					s_xgkicks--;
+#else
 					if (!vu1Thread.semaXGkick.TryWait())
 					{
 						mtvu_lock.unlock();
-						bool kicked = false;
-#ifdef __EMSCRIPTEN__
-						Threading::ScopedWaitTimer timer;
-						// A VU1 program usually ends within microseconds, and waking a sleeping MTGS costs the
-						// VU thread a call to JS (Atomics.notify) per program, 13 % of its time in the crowd
-						// benchmark: spin first, so its Post() finds no sleeper (100 figures in Chrome: 102-104 %
-						// -> 104-110 %). The spin grows while it catches kicks and halves when it ends up
-						// sleeping anyway, so long VU1 programs or a busy machine do not cost a spinning core.
-						int spins = s_xgkick_spins;
-						while (spins > 0 && !(kicked = vu1Thread.semaXGkick.TryWait()))
-							spins--;
-						s_xgkick_spins = kicked ? std::min(XGKICK_SPIN_MAX, s_xgkick_spins + s_xgkick_spins / 8 + 64) :
-						                          std::max(XGKICK_SPIN_MIN, s_xgkick_spins / 2);
-#endif
 						// Wait for MTVU to complete vu1 program
-						if (!kicked)
-							vu1Thread.semaXGkick.Wait();
+						vu1Thread.semaXGkick.Wait();
 						mtvu_lock.lock();
 					}
+#endif
 					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
 					GS_Packet gsPack = path.GetGSPacketMTVU(); // Get vu1 program's xgkick packet(s)
 					if (gsPack.size)
