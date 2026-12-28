@@ -424,6 +424,8 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 		}
 		else if (arg == "-eejit-spin" && has_value)
 			EEJit::g_spin = StringUtil::FromChars<int>(argv[++i]).value_or(1) != 0;
+		else if (arg == "-keep-up")
+			KeepUp::g_enabled = true;
 		else if (arg == "-code-guard" && has_value)
 			CodeWrites::g_guard = StringUtil::FromChars<int>(argv[++i]).value_or(1);
 		else if (arg == "-eejit-bg" && has_value)
@@ -488,11 +490,12 @@ static bool ParseCommandLineArgs(int argc, char* argv[])
 								 "         [-wav FILE.wav [-wav-realtime [-wav-period FRAMES]]]\n"
 								 "         [-set Section/Key=Value]... [-disc-check [LSN,LSN,...]] [disc image]\n"
 								 "         [-eejit 0|1] [-eejit-link 0|1] [-iopjit 0|1] [-eejit-stats] [-eejit-trace SHIFT[,FROM,TO]] [-eejit-mask BITS]\n"
-								 "         [-code-guard 0|1] [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
+								 "         [-code-guard 0|1] [-keep-up] [-eejit-spin 0|1] [-eejit-bg 0|1] [-eejit-ahead 0|1] [-eejit-list FILE] [-eejit-list-out FILE]\n"
 								 "         [-eejit-hot N[,M[,B]]] [-iopjit-hot N[,M[,B]]] [-jit-budget US] [-jit-compile-stats VSYNCS]\n",
 				argv[0]);
 			std::fprintf(stderr, "  -eejit 0 runs the EE interpreter instead of the EE JIT, -iopjit 0 the IOP interpreter instead of the IOP JIT;\n"
 								 "  -eejit-trace prints EE and IOP state hashes to compare runs.\n"
+								 "  -keep-up lets the game skip pictures while the emulator is behind real time (not with -unlimited).\n"
 								 "  -code-guard 0 makes every compiled block compare its code once a vsync, instead of whole pages.\n"
 								 "  -eejit-spin 0 runs idle loops iteration by iteration instead of skipping to the next event.\n"
 								 "  -eejit-list-out writes the EE JIT's code log (the blocks it compiled) to FILE at the end; -eejit-list\n"

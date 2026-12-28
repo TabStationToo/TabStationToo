@@ -8877,6 +8877,9 @@
 	// processor runs fewer instructions per frame, which lightens heavy scenes; some games then run in slow motion or
 	// glitch, so it is off unless chosen.
 	const PREF_EE_RATE = 'pcsx2web.eeRate.';
+	// "Skip pictures" (KeepUp in pcsx2/MTVU.h), per game too: while the emulator is behind real time the EE waits for
+	// VU1, so a game that drops pictures when it is out of time drops some instead of running in slow motion.
+	const PREF_EE_BEHIND = 'pcsx2web.eeBehind.';
 	const EE_RATE_NAMES = { 0: 'off', '-1': 'light', '-2': 'medium', '-3': 'strong' };
 	const eeEls = {
 		btn: $('btn-ee'),
@@ -8884,8 +8887,9 @@
 		game: $('ee-game'),
 		reason: $('ee-reason'),
 		radios: [...document.querySelectorAll('input[name="ee-rate"]')],
+		behind: [...document.querySelectorAll('input[name="ee-behind"]')],
 	};
-	const ee = { serial: '', rate: 0 };
+	const ee = { serial: '', rate: 0, skip: false };
 
 	function eeMenuOpen() {
 		try {
@@ -8900,7 +8904,9 @@
 		const width = Math.min(320, window.innerWidth - 32);
 		const right = Math.max(16, Math.min(window.innerWidth - r.right, window.innerWidth - width - 16));
 		eeEls.menu.style.right = `${Math.round(right)}px`;
-		eeEls.menu.style.bottom = `${Math.round(Math.max(8, window.innerHeight - r.top + 8))}px`;
+		// Above the button, but not past the window's top edge (its height is known once it is open).
+		const above = Math.min(window.innerHeight - r.top + 8, window.innerHeight - eeEls.menu.offsetHeight - 8);
+		eeEls.menu.style.bottom = `${Math.round(Math.max(8, above))}px`;
 	}
 
 	function eeStoredRate(serial) {
@@ -8915,10 +8921,18 @@
 			M._pcsx2web_set_ee_cycle_rate(rate);
 	}
 
+	function eeApplyBehind(skip) {
+		ee.skip = skip;
+		const M = window.Module;
+		if (M && typeof M._pcsx2web_set_keep_up === 'function')
+			M._pcsx2web_set_keep_up(skip ? 1 : 0);
+	}
+
 	// bootRequest(): every boot starts at full speed, until the game is known.
 	function eeBoot() {
 		ee.serial = '';
 		eeApply(0);
+		eeApplyBehind(false);
 		renderEe();
 	}
 
@@ -8927,6 +8941,9 @@
 		ee.serial = serial || '';
 		const rate = ee.serial ? eeStoredRate(ee.serial) : 0;
 		eeApply(rate);
+		eeApplyBehind(!!ee.serial && readPref(PREF_EE_BEHIND + ee.serial) === '1');
+		if (ee.skip)
+			pageLog(`${ee.serial} skips pictures when this computer falls behind.`);
 		if (rate)
 			pageLog(`Underclock for ${ee.serial}: ${EE_RATE_NAMES[rate]} (EE cycle rate ${rate}).`);
 		renderEe();
@@ -8939,11 +8956,15 @@
 			r.checked = Number(r.value) === (known ? ee.rate : 0);
 			r.disabled = !known;
 		}
+		for (const r of eeEls.behind) {
+			r.checked = (r.value === '1') === (known && ee.skip);
+			r.disabled = !known;
+		}
 		eeEls.game.textContent = known ? (disc.runTitle || ee.serial) : running ? 'Not a game with a serial' : 'No game running';
 		eeEls.reason.textContent = known ? 'Remembered for this game. Some games run in slow motion or glitch underclocked.' :
 			'Start a game to choose. Each game keeps its own choice.';
-		eeEls.btn.setAttribute('aria-label', `Underclock, ${EE_RATE_NAMES[known ? ee.rate : 0]}`);
-		eeEls.btn.classList.toggle('on', known && ee.rate !== 0);
+		eeEls.btn.setAttribute('aria-label', `Underclock, ${EE_RATE_NAMES[known ? ee.rate : 0]}${known && ee.skip ? ', skips pictures' : ''}`);
+		eeEls.btn.classList.toggle('on', known && (ee.rate !== 0 || ee.skip));
 		const tip = eeEls.btn.querySelector('.tip');
 		if (tip)
 			tip.textContent = known && ee.rate ? `Underclock: ${EE_RATE_NAMES[ee.rate]}` : 'Underclock';
@@ -8961,6 +8982,17 @@
 				renderEe();
 			});
 		}
+		for (const r of eeEls.behind) {
+			r.addEventListener('change', () => {
+				if (!r.checked || !ee.serial)
+					return;
+				const skip = r.value === '1';
+				writePref(PREF_EE_BEHIND + ee.serial, skip ? '1' : '0');
+				eeApplyBehind(skip);
+				pageLog(skip ? `${ee.serial} skips pictures when this computer falls behind.` : `${ee.serial} slows down when this computer falls behind.`);
+				renderEe();
+			});
+		}
 		eeEls.menu.addEventListener('beforetoggle', (e) => {
 			if (e.newState === 'open') {
 				renderEe();
@@ -8971,6 +9003,7 @@
 			const open = e.newState === 'open';
 			eeEls.btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 			if (open) {
+				placeEeMenu();
 				const first = eeEls.radios.find((x) => x.checked && !x.disabled) || eeEls.radios.find((x) => !x.disabled);
 				(first || eeEls.menu).focus({ preventScroll: true });
 			} else {

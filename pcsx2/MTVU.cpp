@@ -25,6 +25,10 @@ VU_Thread vu1Thread;
 // event test, once it is this many EE cycles old (14 us of the PS2's time).
 static constexpr s32 BATCH_SIZE = _16kb / sizeof(s32);
 static constexpr u64 BATCH_CYCLES = 4096;
+
+std::atomic<bool> KeepUp::g_enabled{false};
+bool KeepUp::g_behind = false;
+u32 KeepUp::g_vsyncs = 0;
 #endif
 
 // Rounds up a size in bytes for size in u32's
@@ -561,16 +565,19 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
 #ifdef ARCH_WASM
-	if (INSTANT_VU1 && !EmuConfig.Speedhacks.EECycleSkip) // nothing needs the VU thread's cycles, in its cache line
+	const u32 cycle_skip = std::max<u32>(EmuConfig.Speedhacks.EECycleSkip, KeepUp::g_behind);
+	if (INSTANT_VU1 && !cycle_skip) // nothing needs the VU thread's cycles, in its cache line
 	{
 		Get_MTVUChanges();
 		return;
 	}
+#else
+	const u32 cycle_skip = EmuConfig.Speedhacks.EECycleSkip;
 #endif
 	u32 cycles = std::max(Get_vuCycles(), 4u);
 	u32 skip_cycles = std::min(cycles, 3000u);
-	cpuRegs.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
-	VU0.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
+	cpuRegs.cycle += skip_cycles * cycle_skip;
+	VU0.cycle += skip_cycles * cycle_skip;
 	Get_MTVUChanges();
 
 	if (!INSTANT_VU1)

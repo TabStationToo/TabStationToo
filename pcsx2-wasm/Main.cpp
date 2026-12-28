@@ -2432,6 +2432,12 @@ EMSCRIPTEN_KEEPALIVE void pcsx2web_set_ee_cycle_rate(int rate)
 		s_cycle_rate_request.store(rate, std::memory_order_release);
 }
 
+/// Keep up: whether the game may skip pictures while the emulator is behind real time (KeepUp in pcsx2/MTVU.h). At once.
+EMSCRIPTEN_KEEPALIVE void pcsx2web_set_keep_up(int on)
+{
+	KeepUp::g_enabled.store(on != 0, std::memory_order_relaxed);
+}
+
 /// Crisp: nearest-neighbour presentation instead of bilinear (applied at the next vsync or boot).
 EMSCRIPTEN_KEEPALIVE void pcsx2web_set_crisp(int crisp)
 {

@@ -147,3 +147,15 @@ private:
 };
 
 extern VU_Thread vu1Thread;
+
+#ifdef ARCH_WASM
+// Keep up (opt-in, per game): while the emulator is behind real time, each VU1 program takes its cycles from the EE, as on
+// a PS2 whose VIF waits for VU1. A game that skips pictures when it is out of time then skips one, and the time that
+// saves catches up, instead of everything running slower. Set by VMManager's limiter, on the EE thread.
+namespace KeepUp
+{
+	extern std::atomic<bool> g_enabled; // any thread
+	extern bool g_behind;
+	extern u32 g_vsyncs; // that ran behind
+} // namespace KeepUp
+#endif

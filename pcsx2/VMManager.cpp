@@ -2310,6 +2310,10 @@ void VMManager::ResetFrameLimiter()
 
 void VMManager::Internal::Throttle(bool vsync_start)
 {
+#ifdef ARCH_WASM
+	if (s_target_speed == 0.0f)
+		KeepUp::g_behind = false;
+#endif
 	if (s_target_speed == 0.0f || s_use_vsync_for_timing)
 		return;
 
@@ -2322,6 +2326,18 @@ void VMManager::Internal::Throttle(bool vsync_start)
 #endif
 	const u64 iEnd = GetCPUTicks(); // The current tick we actually stopped on.
 	const s64 sDeltaTime = iEnd - uExpectedEnd; // The diff between when we stopped and when we expected to.
+
+#ifdef ARCH_WASM
+	if (!vsync_start)
+	{
+		// Keep up: from most of a frame late until the frames that cost less have caught up.
+		if (!KeepUp::g_enabled.load(std::memory_order_relaxed) || sDeltaTime <= 0)
+			KeepUp::g_behind = false;
+		else if (sDeltaTime > s_limiter_ticks_per_frame * 3 / 4)
+			KeepUp::g_behind = true;
+		KeepUp::g_vsyncs += KeepUp::g_behind;
+	}
+#endif
 
 #ifdef __EMSCRIPTEN__
 	// Keep the time a late frame lost, up to a few frames, so the next lighter frames catch it up instead of
